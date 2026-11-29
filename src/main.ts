@@ -11,7 +11,6 @@ import {
 } from './protocol/ahnet-session.js'
 import UpdateActions from './actions.js'
 import avantisConfig from './avantisconfig.json' with { type: 'json' }
-import fader from './fader.json' with { type: 'json' }
 import {
 	GetConfigFields,
 	getChannelCapacities,
@@ -38,6 +37,15 @@ import { buildSceneStateSyncMessages, parseSceneNameFrame, parseSceneStateFrame 
 import { buildSceneDirectoryNameRequest, parseSceneDirectoryNameFrame } from './protocol/scene-directory.js'
 import { parseRawMidiHex } from './protocol/raw-midi.js'
 import { faderVariableId } from './protocol/fader-variable.js'
+import {
+	adjustLevel,
+	clampLevel,
+	dbToLevel,
+	formatLevel,
+	LEVEL_DOCUMENTED_FINITE_MIN,
+	LEVEL_MAX,
+	LEVEL_MIN,
+} from './protocol/levels.js'
 import { buildMmcTransportMessage } from './protocol/mmc.js'
 import {
 	buildGlobalTempoPeriodMessage,
@@ -191,29 +199,22 @@ const HELD_AHNET_COMMAND_MAX_AGE_MS = 2500
 const SysExHeader = [0xf0, 0x00, 0x00, 0x1a, 0x50, 0x10, 0x01, 0x00]
 const configFields = GetConfigFields()
 
-const faderLevelToDbMap: string[] = new Array(128).fill('-inf')
-
-function initFaderLevelToDbMap(): void {
-	const faderLevels = fader.level.map(([db, hex]) => ({ db, val: parseInt(hex, 16) }))
-	faderLevels.sort((a, b) => a.val - b.val)
-
-	let currentIdx = 0
-	for (let val = 0; val <= 127; val++) {
-		while (
-			currentIdx < faderLevels.length - 1 &&
-			Math.abs(faderLevels[currentIdx + 1].val - val) <= Math.abs(faderLevels[currentIdx].val - val)
-		) {
-			currentIdx++
-		}
-		faderLevelToDbMap[val] = faderLevels[currentIdx].db
-	}
-}
-
-initFaderLevelToDbMap()
-
 type ActionExecution = {
 	action: string
 	options: CompanionOptionValues
+}
+
+type AdjustOptions = {
+	channel: number
+	delta: string | number
+	minLevel?: string | number
+	maxLevel?: string | number
+	unknownLevel?: string | number
+}
+
+type SendAdjustOptions = Omit<AdjustOptions, 'channel'> & {
+	srcChannel: string | number
+	destChannel: number
 }
 
 type PendingSceneSequence = {
@@ -265,6 +266,15 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	ahNetSessionMode: AhNetStartMode = 'initial'
 	ahNetSceneDirectoryStartTimer?: NodeJS.Timeout
 	faderLevelCache: Record<string, number> = {}
+	/**
+	 * Send levels, keyed by source and destination.  Unlike fader levels there
+	 * is no documented NRPN readback for these, so this is seeded by whatever
+	 * we send and by any send-level SysEx the desk reports.
+	 */
+	sendLevelCache: Record<string, number> = {}
+
+	/** Variables registered on demand for the sends that have actually been touched. */
+	sendVariableNames: Record<string, string> = {}
 	muteStateCache: Record<string, boolean> = {}
 	faderFadeTimers: Record<string, NodeJS.Timeout[]> = {}
 	nrpnMSB: Record<number, number> = {}
@@ -1963,6 +1973,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			}
 
 			const frame = combined.subarray(start, end + 1)
+			this.handleIncomingSendSysex(frame)
 			const reply = parseChannelInfoReply(frame)
 			this.acknowledgeCommandHealthProbe(reply)
 			const baseMidiChannel = (this.config.midiBase ?? 1) - 1
@@ -1986,6 +1997,46 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			}
 			combined = combined.subarray(end + 1)
 		}
+	}
+
+	/**
+	 * The published protocol documents only how to set send levels. If the desk
+	 * ever reports one anyway, learn the real value rather than trust the cache.
+	 */
+	handleIncomingSendSysex(frame: Buffer): void {
+		if (frame.length < SysExHeader.length + 7 || frame[frame.length - 1] !== 0xf7) {
+			return
+		}
+
+		for (let index = 0; index < SysExHeader.length; index++) {
+			if (frame[index] !== SysExHeader[index]) {
+				return
+			}
+		}
+
+		const payload = frame.subarray(SysExHeader.length, frame.length - 1)
+		if (payload.length < 6 || payload[1] !== 0x0d) {
+			return
+		}
+
+		const midiBase = (this.config.midiBase ?? 1) - 1
+		const srcMidiChnl = payload[0] - midiBase
+		const destMidiChnl = payload[3] - midiBase
+		const srcChannel = payload[2]
+		const destChannel = payload[4]
+		const level = payload[5]
+
+		if (srcMidiChnl < 0 || destMidiChnl < 0 || srcChannel > LEVEL_MAX || destChannel > LEVEL_MAX || level > LEVEL_MAX) {
+			return
+		}
+
+		this.updateSendLevel(
+			`${srcMidiChnl}:${srcChannel}:${destMidiChnl}:${destChannel}`,
+			srcChannel,
+			destMidiChnl,
+			destChannel,
+			level,
+		)
 	}
 
 	processIncomingMidi(data: Buffer): void {
@@ -2173,8 +2224,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const midiBase = (this.config.midiBase ?? 1) - 1
 		const variableId = faderVariableId(midiOffset - midiBase, channel)
 		if (!variableId) return
-		const dbStr = faderLevelToDbMap[level] ?? '-inf'
-		this.setVariableValues({ [variableId]: `${dbStr} dB` })
+		this.setVariableValues({ [variableId]: formatLevel(level) })
 	}
 
 	action(action: ActionExecution): void {
@@ -2203,6 +2253,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					midiBase,
 				)
 				break
+			case 'fader_adjust_input':
+				this.handleFaderAdjustAction(opt as AdjustOptions, midiBase)
+				break
 			case 'mute_mono_group':
 			case 'mute_stereo_group':
 				this.handleMuteAction(opt as { channel: number; mute: string | boolean }, midiBase + 1)
@@ -2220,6 +2273,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					opt as { channel: number; direction: string; amountDb: number; fadeDuration?: string | number },
 					midiBase + 1,
 				)
+				break
+			case 'fader_adjust_mono_group':
+			case 'fader_adjust_stereo_group':
+				this.handleFaderAdjustAction(opt as AdjustOptions, midiBase + 1)
 				break
 			case 'mute_mono_aux':
 			case 'mute_stereo_aux':
@@ -2239,6 +2296,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					midiBase + 2,
 				)
 				break
+			case 'fader_adjust_mono_aux':
+			case 'fader_adjust_stereo_aux':
+				this.handleFaderAdjustAction(opt as AdjustOptions, midiBase + 2)
+				break
 			case 'mute_mono_matrix':
 			case 'mute_stereo_matrix':
 				this.handleMuteAction(opt as { channel: number; mute: string | boolean }, midiBase + 3)
@@ -2256,6 +2317,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					opt as { channel: number; direction: string; amountDb: number; fadeDuration?: string | number },
 					midiBase + 3,
 				)
+				break
+			case 'fader_adjust_mono_matrix':
+			case 'fader_adjust_stereo_matrix':
+				this.handleFaderAdjustAction(opt as AdjustOptions, midiBase + 3)
 				break
 			case 'mute_mono_fx_send':
 			case 'mute_stereo_fx_send':
@@ -2290,6 +2355,15 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					opt as { channel: number; direction: string; amountDb: number; fadeDuration?: string | number },
 					midiBase + 4,
 				)
+				break
+			case 'fader_adjust_DCA':
+			case 'fader_adjust_mono_fx_send':
+			case 'fader_adjust_stereo_fx_send':
+			case 'fader_adjust_fx_return':
+			case 'fader_adjust_master':
+			case 'fader_adjust_ufx_send':
+			case 'fader_adjust_ufx_return':
+				this.handleFaderAdjustAction(opt as AdjustOptions, midiBase + 4)
 				break
 			case 'dca_assign':
 				bufferCommands = this.buildAssignCommands(
@@ -2354,6 +2428,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					2,
 				)
 				break
+			case 'send_adjust_input_to_mono_aux':
+			case 'send_adjust_input_to_stereo_aux':
+				bufferCommands = this.buildSendAdjustCommand(opt as SendAdjustOptions, midiBase, 0, 2)
+				break
 			case 'send_input_to_mono_aux_number':
 				bufferCommands = this.buildSendLevelNumberCommand(
 					opt as { srcChannel: string | number; destChannel: number; 'level-int': number },
@@ -2371,6 +2449,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					3,
 				)
 				break
+			case 'send_adjust_input_to_mono_matrix':
+			case 'send_adjust_input_to_stereo_matrix':
+				bufferCommands = this.buildSendAdjustCommand(opt as SendAdjustOptions, midiBase, 0, 3)
+				break
 			case 'send_input_to_mono_fx_return':
 			case 'send_input_to_stereo_fx_return':
 				bufferCommands = this.buildSendLevelCommand(
@@ -2379,6 +2461,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					0,
 					4,
 				)
+				break
+			case 'send_adjust_input_to_mono_fx_send':
+			case 'send_adjust_input_to_stereo_fx_send':
+				bufferCommands = this.buildSendAdjustCommand(opt as SendAdjustOptions, midiBase, 0, 4)
 				break
 			case 'send_input_to_fx_return':
 				this.log('warn', 'This legacy action is unsupported: Avantis inputs can send to FX Sends, not FX Returns.')
@@ -2484,25 +2570,137 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	): void {
 		const channel = Number(opt.channel)
 		const currentLevel = this.faderLevelCache[`${midiOffset}:${channel}`]
-		const currentDbLabel = currentLevel === undefined ? undefined : faderLevelToDbMap[currentLevel]
-		const currentDb = currentDbLabel === undefined || currentDbLabel === '-inf' ? undefined : Number(currentDbLabel)
 		const amountDb = Number(opt.amountDb)
 
-		if (currentDb === undefined || !Number.isFinite(amountDb) || amountDb <= 0) {
+		if (currentLevel === undefined || currentLevel === LEVEL_MIN || !Number.isFinite(amountDb) || amountDb <= 0) {
 			this.log('warn', `Cannot move fader relatively because its current level is unknown (channel ${channel + 1}).`)
 			return
 		}
 
 		const signedAmount = opt.direction === 'decrease' ? -amountDb : amountDb
-		const requestedDb = Math.max(-50, Math.min(10, currentDb + signedAmount))
-		const availableLevels = fader.level
-			.filter(([db]) => db !== '-inf')
-			.map(([db, hex]) => ({ db: Number(db), level: parseInt(hex, 16) }))
-		const target = availableLevels.reduce((closest, candidate) =>
-			Math.abs(candidate.db - requestedDb) < Math.abs(closest.db - requestedDb) ? candidate : closest,
-		)
+		const target = adjustLevel(currentLevel, signedAmount, dbToLevel(-50), LEVEL_MAX)
+		if (target === currentLevel) return
 
-		this.handleFaderAction({ channel, level: String(target.level), fadeDuration: opt.fadeDuration }, midiOffset)
+		this.handleFaderAction({ channel, level: String(target), fadeDuration: opt.fadeDuration }, midiOffset)
+	}
+
+	/**
+	 * Resolve the starting level for a signed relative move. Returns null when
+	 * no level is known and the action is set to wait instead of assuming one.
+	 */
+	resolveCurrentLevel(cached: number | undefined, opt: AdjustOptions | SendAdjustOptions): number | null {
+		if (cached !== undefined) {
+			return clampLevel(cached)
+		}
+
+		if (opt.unknownLevel === undefined || opt.unknownLevel === 'none') {
+			return null
+		}
+
+		return clampLevel(Number(opt.unknownLevel))
+	}
+
+	resolveAdjustedLevel(current: number, opt: AdjustOptions | SendAdjustOptions): number {
+		const delta = Number(opt.delta ?? 0)
+		if (!Number.isFinite(delta)) return current
+
+		const minLevel = opt.minLevel === undefined ? LEVEL_DOCUMENTED_FINITE_MIN : Number(opt.minLevel)
+		const maxLevel = opt.maxLevel === undefined ? LEVEL_MAX : Number(opt.maxLevel)
+
+		return adjustLevel(current, delta, minLevel, maxLevel)
+	}
+
+	handleFaderAdjustAction(opt: AdjustOptions, midiOffset: number): void {
+		const channel = Number(opt.channel)
+		const key = `${midiOffset}:${channel}`
+		const current = this.resolveCurrentLevel(this.faderLevelCache[key], opt)
+
+		if (current === null) {
+			this.log(
+				'info',
+				'Ignoring relative fader move: no level known yet for this channel. Move it once on the desk, set it from Companion, or choose a starting level in the action.',
+			)
+			return
+		}
+
+		const level = this.resolveAdjustedLevel(current, opt)
+		if (level === current) return
+
+		this.handleFaderAction({ channel, level: String(level) }, midiOffset)
+	}
+
+	buildSendAdjustCommand(
+		opt: SendAdjustOptions,
+		baseMidi: number,
+		srcMidiChnl: number,
+		destMidiChnl: number,
+	): Buffer[] {
+		const srcChannel = Number(opt.srcChannel)
+		const destChannel = Number(opt.destChannel)
+		const key = `${srcMidiChnl}:${srcChannel}:${destMidiChnl}:${destChannel}`
+		const current = this.resolveCurrentLevel(this.sendLevelCache[key], opt)
+
+		if (current === null) {
+			this.log(
+				'info',
+				'Ignoring relative send move: no level known yet for this send. The desk does not report send levels, so set it once from Companion or choose a starting level in the action.',
+			)
+			return []
+		}
+
+		const level = this.resolveAdjustedLevel(current, opt)
+		if (level === current) return []
+
+		return this.buildSendLevelCommand(
+			{ srcChannel, destChannel, level: String(level) },
+			baseMidi,
+			srcMidiChnl,
+			destMidiChnl,
+		)
+	}
+
+	/**
+	 * Name for a send target, following the note numbers in the protocol
+	 * reference table.
+	 */
+	describeSendTarget(destMidiChnl: number, destChannel: number): string {
+		if (destMidiChnl === 2) {
+			return destChannel >= 0x40 ? `stereo_aux_${destChannel - 0x40 + 1}` : `mono_aux_${destChannel + 1}`
+		}
+		if (destMidiChnl === 3) {
+			return destChannel >= 0x40 ? `stereo_matrix_${destChannel - 0x40 + 1}` : `mono_matrix_${destChannel + 1}`
+		}
+		if (destMidiChnl === 4) {
+			if (destChannel >= 0x30 && destChannel <= 0x32) {
+				return `main_${destChannel - 0x30 + 1}`
+			}
+			if (destChannel >= 0x20 && destChannel <= 0x2b) {
+				return `fx_return_${destChannel - 0x20 + 1}`
+			}
+			if (destChannel >= 0x10 && destChannel <= 0x1b) {
+				return `stereo_fx_send_${destChannel - 0x10 + 1}`
+			}
+			return `mono_fx_send_${destChannel + 1}`
+		}
+
+		return `mix_${destMidiChnl}_${destChannel}`
+	}
+
+	/**
+	 * Record a send level and expose it as a variable. There are too many
+	 * source/destination pairs to declare up front, so a variable appears the
+	 * first time a given send is used.
+	 */
+	updateSendLevel(key: string, srcChannel: number, destMidiChnl: number, destChannel: number, level: number): void {
+		this.sendLevelCache[key] = level
+
+		const variableId = `send_in${srcChannel + 1}_to_${this.describeSendTarget(destMidiChnl, destChannel)}`
+		if (!this.sendVariableNames[key]) {
+			this.sendVariableNames[key] = variableId
+			UpdateVariableDefinitions(this, false)
+		}
+
+		this.setVariableValues({ [variableId]: formatLevel(level) })
 	}
 
 	fadeFaderCommand(opt: { level: string; channel: number }, midiOffset: number, fadeDuration: number): void {
@@ -2932,18 +3130,29 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		destMidiChnl: number,
 	): Buffer[] {
 		const sourceChannels = Array.isArray(opt.srcChannel) ? opt.srcChannel : [opt.srcChannel]
-		return sourceChannels.map((sourceChannel) =>
-			Buffer.from([
+		const level = parseInt(opt.level)
+
+		return sourceChannels.map((sourceChannel) => {
+			const source = parseInt(String(sourceChannel))
+			this.updateSendLevel(
+				`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`,
+				source,
+				destMidiChnl,
+				opt.destChannel,
+				level,
+			)
+
+			return Buffer.from([
 				...SysExHeader,
 				0x00 + baseMidi + srcMidiChnl,
 				0x0d,
-				parseInt(String(sourceChannel)),
+				source,
 				baseMidi + destMidiChnl,
 				opt.destChannel,
-				parseInt(opt.level),
+				level,
 				0xf7,
-			]),
-		)
+			])
+		})
 	}
 
 	buildSendLevelNumberCommand(
@@ -2975,16 +3184,26 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			'0x6B',
 		]
 		const levelAsHexString = levelMap[opt['level-int']] ?? '0x00'
+		const source = parseInt(String(opt.srcChannel))
+		const level = parseInt(levelAsHexString)
+
+		this.updateSendLevel(
+			`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`,
+			source,
+			destMidiChnl,
+			opt.destChannel,
+			level,
+		)
 
 		return [
 			Buffer.from([
 				...SysExHeader,
 				0x00 + baseMidi + srcMidiChnl,
 				0x0d,
-				parseInt(String(opt.srcChannel)),
+				source,
 				baseMidi + destMidiChnl,
 				opt.destChannel,
-				parseInt(levelAsHexString),
+				level,
 				0xf7,
 			]),
 		]

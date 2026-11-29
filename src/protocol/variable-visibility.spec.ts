@@ -25,6 +25,7 @@ function variableHarness(syncEnabled: boolean) {
 			sceneNameRetrievalLimit: 100,
 		},
 		faderSyncStatus: syncEnabled ? 'Synchronizing' : 'Disabled',
+		sendVariableNames: {},
 		commandConnectionState: 'Offline',
 		synchronizationConnectionState: syncEnabled ? 'Connecting' : 'Disabled',
 		lastSceneNumber: 0,

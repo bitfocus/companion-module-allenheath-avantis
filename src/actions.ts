@@ -23,6 +23,7 @@ import { MMC_TRANSPORT_CHOICES } from './protocol/mmc.js'
 import { GLOBAL_TEMPO_MAX_BPM, GLOBAL_TEMPO_MIN_BPM } from './protocol/global-tempo.js'
 import { UFX_BYPASS_COUNT } from './protocol/ufx-bypass.js'
 import { buildConsoleFaderTargets } from './protocol/console-fader-sync.js'
+import { LEVEL_DOCUMENTED_FINITE_MIN, LEVEL_MAX } from './protocol/levels.js'
 
 type ChoiceGroup = {
 	name: string
@@ -226,6 +227,97 @@ export function UpdateActions(self: ModuleInstance): void {
 		callback: (action) => dispatchAction(self, action),
 	})
 
+	// Shared tail for the signed relative actions used by rotary controls.
+	const adjustOptions = () =>
+		[
+			{
+				type: 'number',
+				label: 'Adjust by (dB)',
+				id: 'delta',
+				default: 1,
+				min: -24,
+				max: 24,
+				step: 0.5,
+				tooltip:
+					'Positive values move up, negative values move down. On Companion 5.1+, expression mode can use $(this:delta) for one action in both rotate directions.',
+			},
+			{
+				type: 'dropdown',
+				label: 'Lower limit',
+				id: 'minLevel',
+				default: LEVEL_DOCUMENTED_FINITE_MIN,
+				choices: faderChoices.values,
+				minChoicesForSearch: 0,
+				tooltip:
+					'The level will never be driven below this. The default is -45 dB, the lowest finite value in the published table.',
+			},
+			{
+				type: 'dropdown',
+				label: 'Upper limit',
+				id: 'maxLevel',
+				default: LEVEL_MAX,
+				choices: faderChoices.values,
+				minChoicesForSearch: 0,
+				tooltip: 'The level will never be driven above this.',
+			},
+			{
+				type: 'dropdown',
+				label: 'If the current level is unknown',
+				id: 'unknownLevel',
+				default: 'none',
+				choices: [{ id: 'none', label: 'Do nothing (wait until the level is known)' }, ...faderChoices.values],
+				minChoicesForSearch: 0,
+				tooltip:
+					'Relative moves need a starting point. Waiting is safest: assuming a level means the first turn jumps the level from wherever it really is to whatever was assumed.',
+			},
+		] satisfies CompanionActionDefinition['options']
+
+	const faderAdjustActionBuilder = (label: string, choice: ChoiceGroup): CompanionActionDefinition => ({
+		name: label,
+		description: `Move one ${choice.name.toLowerCase()} fader by a signed dB amount, with limits and an unknown-level policy.`,
+		options: [
+			{
+				type: 'dropdown',
+				label: choice.name,
+				id: 'channel',
+				default: 1 + choice.offset,
+				choices: choice.values,
+				minChoicesForSearch: 0,
+			},
+			...adjustOptions(),
+		],
+		callback: (action) => dispatchAction(self, action),
+	})
+
+	const sendAdjustActionBuilder = (
+		label: string,
+		srcChoice: ChoiceGroup,
+		destChoice: ChoiceGroup,
+	): CompanionActionDefinition => ({
+		name: label,
+		description: `Move one ${srcChoice.name.toLowerCase()} send to a ${destChoice.name.toLowerCase()} by a signed dB amount.`,
+		options: [
+			{
+				type: 'dropdown',
+				label: srcChoice.name,
+				id: 'srcChannel',
+				default: 1 + srcChoice.offset,
+				choices: srcChoice.values,
+				minChoicesForSearch: 0,
+			},
+			{
+				type: 'dropdown',
+				label: destChoice.name,
+				id: 'destChannel',
+				default: 1 + destChoice.offset,
+				choices: destChoice.values,
+				minChoicesForSearch: 0,
+			},
+			...adjustOptions(),
+		],
+		callback: (action) => dispatchAction(self, action),
+	})
+
 	const sendLevelActionBuilder = (
 		label: string,
 		srcChoice: ChoiceGroup,
@@ -378,6 +470,25 @@ export function UpdateActions(self: ModuleInstance): void {
 	actions['relative_fader_fx_return'] = relativeFaderActionBuilder('FX Return: Move Fader Relative', fxReturns)
 	actions['relative_fader_DCA'] = relativeFaderActionBuilder('DCA: Move Fader Relative', dca)
 
+	actions['fader_adjust_input'] = faderAdjustActionBuilder('Input: Adjust Fader (relative)', inputChannels)
+	actions['fader_adjust_mono_group'] = faderAdjustActionBuilder('Mono Group: Adjust Fader (relative)', monoGroups)
+	actions['fader_adjust_stereo_group'] = faderAdjustActionBuilder('Stereo Group: Adjust Fader (relative)', stereoGroups)
+	actions['fader_adjust_mono_aux'] = faderAdjustActionBuilder('Mono Aux: Adjust Fader (relative)', monoAuxes)
+	actions['fader_adjust_stereo_aux'] = faderAdjustActionBuilder('Stereo Aux: Adjust Fader (relative)', stereoAuxes)
+	actions['fader_adjust_mono_matrix'] = faderAdjustActionBuilder('Mono Matrix: Adjust Fader (relative)', monoMatrices)
+	actions['fader_adjust_stereo_matrix'] = faderAdjustActionBuilder(
+		'Stereo Matrix: Adjust Fader (relative)',
+		stereoMatrices,
+	)
+	actions['fader_adjust_mono_fx_send'] = faderAdjustActionBuilder('Mono FX Send: Adjust Fader (relative)', monoFxSends)
+	actions['fader_adjust_stereo_fx_send'] = faderAdjustActionBuilder(
+		'Stereo FX Send: Adjust Fader (relative)',
+		stereoFxSends,
+	)
+	actions['fader_adjust_master'] = faderAdjustActionBuilder('Main Mix: Adjust Fader (relative)', mainMix)
+	actions['fader_adjust_fx_return'] = faderAdjustActionBuilder('FX Return: Adjust Fader (relative)', fxReturns)
+	actions['fader_adjust_DCA'] = faderAdjustActionBuilder('DCA: Adjust Fader (relative)', dca)
+
 	if (self.config.rackUfxInstalled === true) {
 		actions['mute_ufx_send'] = muteActionBuilder('RackUltraFX Send: Mute', ufxSends)
 		actions['mute_ufx_return'] = muteActionBuilder('RackUltraFX Return: Mute', ufxReturns)
@@ -386,6 +497,11 @@ export function UpdateActions(self: ModuleInstance): void {
 		actions['relative_fader_ufx_send'] = relativeFaderActionBuilder('RackUltraFX Send: Move Fader Relative', ufxSends)
 		actions['relative_fader_ufx_return'] = relativeFaderActionBuilder(
 			'RackUltraFX Return: Move Fader Relative',
+			ufxReturns,
+		)
+		actions['fader_adjust_ufx_send'] = faderAdjustActionBuilder('RackUltraFX Send: Adjust Fader (relative)', ufxSends)
+		actions['fader_adjust_ufx_return'] = faderAdjustActionBuilder(
+			'RackUltraFX Return: Adjust Fader (relative)',
 			ufxReturns,
 		)
 	}
@@ -973,6 +1089,37 @@ export function UpdateActions(self: ModuleInstance): void {
 		'Routing: Set Input Send to Stereo Matrix',
 		inputChannels,
 		stereoMatrices,
+	)
+
+	actions['send_adjust_input_to_mono_aux'] = sendAdjustActionBuilder(
+		'Routing: Adjust Input Send to Mono Aux (relative)',
+		inputChannels,
+		monoAuxes,
+	)
+	actions['send_adjust_input_to_stereo_aux'] = sendAdjustActionBuilder(
+		'Routing: Adjust Input Send to Stereo Aux (relative)',
+		inputChannels,
+		stereoAuxes,
+	)
+	actions['send_adjust_input_to_mono_matrix'] = sendAdjustActionBuilder(
+		'Routing: Adjust Input Send to Mono Matrix (relative)',
+		inputChannels,
+		monoMatrices,
+	)
+	actions['send_adjust_input_to_stereo_matrix'] = sendAdjustActionBuilder(
+		'Routing: Adjust Input Send to Stereo Matrix (relative)',
+		inputChannels,
+		stereoMatrices,
+	)
+	actions['send_adjust_input_to_mono_fx_send'] = sendAdjustActionBuilder(
+		'Routing: Adjust Input Send to Mono FX (relative)',
+		inputChannels,
+		monoFxSends,
+	)
+	actions['send_adjust_input_to_stereo_fx_send'] = sendAdjustActionBuilder(
+		'Routing: Adjust Input Send to Stereo FX (relative)',
+		inputChannels,
+		stereoFxSends,
 	)
 
 	actions['send_input_to'] = {

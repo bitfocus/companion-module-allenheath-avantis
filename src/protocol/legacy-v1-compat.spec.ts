@@ -85,8 +85,12 @@ function protocolInstance(): ModuleInstance {
 	const instance = Object.create(ModuleInstance.prototype) as ModuleInstance
 	instance.config = config
 	instance.muteStateCache = {}
+	instance.sendLevelCache = {}
+	instance.sendVariableNames = {}
+	instance.pendingSceneSequences = []
 	instance.inputNameCache = {}
 	instance.inputColorCache = {}
+	instance.setVariableDefinitions = () => undefined
 	instance.setVariableValues = () => undefined
 	return instance
 }

@@ -10,7 +10,7 @@ Allen & Heath confirms that MIDI connections are not aware of console user profi
 
 1. Add an **Allen & Heath Avantis** connection in Companion.
 2. Enter the console IP address.
-3. Enter the MIDI Base Channel configured under **Utility > Control > MIDI**. It cannot exceed 12.
+3. Enter the MIDI Base Channel configured under **Utility > Control > MIDI**. It cannot exceed 12. The console's factory default is 12; this module's field defaults to 1, so check it matches or nothing will respond.
 4. Enable **Console synchronization** only if its additional AH-Net features are needed and the limitations above are acceptable.
 5. Save the connection and confirm that its status is **OK**.
 
@@ -53,9 +53,27 @@ Name-based recall requires Console synchronization and scene-name retrieval. Mat
 
 ## Faders
 
-Set a fade time of `0` for an immediate move. Timed and relative moves require a known synchronized starting level. If the starting value is unknown, the module refuses the move rather than guessing with live audio.
+Set a fade time of `0` for an immediate move. Timed moves and the older **Move Fader Relative** actions require a known synchronized starting level. If the starting value is unknown, they refuse the move rather than guess with live audio.
 
 **Fade updates per second (5–40)** controls timed-fade resolution. The default of 20 is recommended. Higher values are smoother but send more commands only while a fade is running.
+
+## Dials and other rotary controls
+
+Every fader and send has an **Adjust … (relative)** action alongside the absolute "set to level" one. Put the same action on Rotate Left and Rotate Right with opposite **Adjust by (dB)** values, such as `-1` and `+1`, and the dial trims the level.
+
+On Companion 5.1 or newer, the action's **Adjust by** field also supports expression mode. Enter `$(this:delta)` and put the same action on both rotate directions; the dial then reports how far it moved itself. Leave the older fixed ±1 setup for older Companion builds.
+
+On a Stream Deck+, turn on **Enable Rotary Actions** in the button's options first, otherwise the rotate action groups are not shown. The **Dials (Stream Deck+)** preset section has these built for input faders, DCAs, mains, aux masters, and channel-to-aux sends.
+
+### Options on the relative actions
+
+- **Adjust by (dB)** — how far one detent moves the level.
+- **Lower limit / Upper limit** — the level is never driven outside this window. The default lower limit is -45 dB because that is the lowest finite value in the published protocol table; **-inf** remains selectable.
+- **If the current level is unknown** — by default the action does nothing and logs why.
+
+The shipped dial presets put an absolute "set to level" on the button press: 0 dB for faders, -20 dB for sends. Pressing the dial establishes a known starting point, then turning works from there.
+
+Send levels are not documented as readable by the protocol. The module remembers what it sends, and if the desk reports a send level it learns that value. If neither has happened, relative send moves wait because there is no safe starting point.
 
 ## Connection variables
 

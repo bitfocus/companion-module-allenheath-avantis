@@ -18,6 +18,7 @@ import {
 } from './protocol/ufx.js'
 import { MMC_TRANSPORT_CHOICES } from './protocol/mmc.js'
 import { VIRTUAL_SOUNDCHECK_MODE_CHOICES } from './protocol/virtual-soundcheck.js'
+import { dbToLevel, LEVEL_DOCUMENTED_FINITE_MIN, LEVEL_MAX, LEVEL_UNITY } from './protocol/levels.js'
 
 const BLACK = combineRgb(0, 0, 0)
 const WHITE = combineRgb(255, 255, 255)
@@ -117,8 +118,151 @@ function buildFaderPreset(
 	}
 }
 
+/**
+ * A rotary preset for a Stream Deck+ dial (or any surface with rotation).
+ *
+ * Turning nudges the level; pressing sets it to a known value. The press
+ * matters because relative moves sit still until the level is known rather
+ * than assume one and jump a live fader on the first turn.
+ */
+function buildFaderDialPreset(
+	id: string,
+	name: string,
+	text: string,
+	actionId: 'fader_adjust_input' | 'fader_adjust_mono_aux' | 'fader_adjust_DCA' | 'fader_adjust_master',
+	seedActionId: 'fader_input' | 'fader_mono_aux' | 'fader_DCA' | 'fader_master',
+	channel: number,
+	bgcolor: number,
+): CompanionSimplePresetDefinition<ModuleSchema> {
+	const adjust = {
+		channel,
+		minLevel: LEVEL_DOCUMENTED_FINITE_MIN,
+		maxLevel: LEVEL_MAX,
+		unknownLevel: 'none',
+	}
+
+	return {
+		type: 'simple',
+		name,
+		style: { text, size: 'auto', color: WHITE, bgcolor },
+		steps: [
+			{
+				down: [{ actionId: seedActionId, options: { channel, level: LEVEL_UNITY, fadeDuration: 0 } }],
+				up: [],
+				rotate_left: [{ actionId, options: { ...adjust, delta: -1 } }],
+				rotate_right: [{ actionId, options: { ...adjust, delta: 1 } }],
+			},
+		],
+		feedbacks: [],
+		keywords: [id, 'dial', 'rotary', 'fader', 'trim'],
+	}
+}
+
+function buildSendDialPreset(
+	id: string,
+	name: string,
+	text: string,
+	srcChannel: number,
+	destChannel: number,
+	bgcolor: number,
+): CompanionSimplePresetDefinition<ModuleSchema> {
+	const adjust = {
+		srcChannel,
+		destChannel,
+		minLevel: LEVEL_DOCUMENTED_FINITE_MIN,
+		maxLevel: LEVEL_MAX,
+		unknownLevel: 'none',
+	}
+
+	return {
+		type: 'simple',
+		name,
+		style: { text, size: 'auto', color: WHITE, bgcolor },
+		steps: [
+			{
+				// The desk does not report send levels, so the press is the only
+				// way this dial learns where it is starting from.
+				down: [
+					{
+						actionId: 'send_input_to_mono_aux',
+						options: { srcChannel: [srcChannel], destChannel, level: dbToLevel(-20) },
+					},
+				],
+				up: [],
+				rotate_left: [{ actionId: 'send_adjust_input_to_mono_aux', options: { ...adjust, delta: -1 } }],
+				rotate_right: [{ actionId: 'send_adjust_input_to_mono_aux', options: { ...adjust, delta: 1 } }],
+			},
+		],
+		feedbacks: [],
+		keywords: [id, 'dial', 'rotary', 'send', 'monitor', 'aux'],
+	}
+}
+
+function addDialPresets(presets: CompanionPresetDefinitions<ModuleSchema>, inputCount: number): void {
+	const avantis = avantisConfig.config
+	const auxDialCount = Math.min(8, avantis.mono.auxCount)
+
+	for (let channel = 1; channel <= inputCount; channel++) {
+		presets[`dial_fader_input_${channel}`] = buildFaderDialPreset(
+			`dial_fader_input_${channel}`,
+			`Dial: CH ${channel} fader`,
+			`CH ${channel}\n$(this:fader_input_${channel})\npress 0dB`,
+			'fader_adjust_input',
+			'fader_input',
+			channel - 1,
+			BLUE,
+		)
+	}
+
+	for (let dca = 1; dca <= avantis.dcaCount; dca++) {
+		presets[`dial_fader_dca_${dca}`] = buildFaderDialPreset(
+			`dial_fader_dca_${dca}`,
+			`Dial: DCA ${dca} fader`,
+			`DCA ${dca}\n$(this:fader_dca_${dca})\npress 0dB`,
+			'fader_adjust_DCA',
+			'fader_DCA',
+			dca + 0x35,
+			PURPLE,
+		)
+	}
+
+	for (let main = 1; main <= avantis.mainsCount; main++) {
+		presets[`dial_fader_main_${main}`] = buildFaderDialPreset(
+			`dial_fader_main_${main}`,
+			`Dial: Main ${main} fader`,
+			`MAIN ${main}\n$(this:fader_main_${main})\npress 0dB`,
+			'fader_adjust_master',
+			'fader_master',
+			main + 0x2f,
+			GREEN,
+		)
+	}
+
+	for (let aux = 1; aux <= auxDialCount; aux++) {
+		presets[`dial_fader_mono_aux_${aux}`] = buildFaderDialPreset(
+			`dial_fader_mono_aux_${aux}`,
+			`Dial: Mono Aux ${aux} master fader`,
+			`AUX ${aux}\n$(this:fader_mono_aux_${aux})\npress 0dB`,
+			'fader_adjust_mono_aux',
+			'fader_mono_aux',
+			aux - 1,
+			AMBER,
+		)
+
+		// Monitor sends: input 1 into each aux, as a template to edit.
+		presets[`dial_send_in1_mono_aux_${aux}`] = buildSendDialPreset(
+			`dial_send_in1_mono_aux_${aux}`,
+			`Dial: CH 1 send to Mono Aux ${aux}`,
+			`CH 1>AUX ${aux}\n$(this:send_in1_to_mono_aux_${aux})\npress -20dB`,
+			0,
+			aux - 1,
+			AMBER,
+		)
+	}
+}
+
 export function GetPresetDefinitions(
-	_inputCount: number,
+	inputCount: number,
 	rackUfxInstalled = false,
 	sceneNameRetrievalLimit = 0,
 ): CompanionPresetDefinitions<ModuleSchema> {
@@ -689,11 +833,13 @@ export function GetPresetDefinitions(
 		keywords: ['usb', 'audio', 'playback', 'stop'],
 	}
 
+	addDialPresets(presets, inputCount)
+
 	return presets
 }
 
 export function GetPresetSections(
-	_inputCount: number,
+	inputCount: number,
 	rackUfxInstalled = false,
 ): CompanionPresetSection<ModuleSchema>[] {
 	const avantis = avantisConfig.config
@@ -727,6 +873,21 @@ export function GetPresetSections(
 	const sendLevelPresets: string[] = []
 	for (let i = 1; i <= Math.min(avantis.mono.auxCount, 16); i++) {
 		sendLevelPresets.push(`send_ch1_mono_aux_${i}_0db`)
+	}
+
+	const dialPresets: string[] = []
+	for (let i = 1; i <= inputCount; i++) {
+		dialPresets.push(`dial_fader_input_${i}`)
+	}
+	for (let i = 1; i <= avantis.dcaCount; i++) {
+		dialPresets.push(`dial_fader_dca_${i}`)
+	}
+	for (let i = 1; i <= avantis.mainsCount; i++) {
+		dialPresets.push(`dial_fader_main_${i}`)
+	}
+	for (let i = 1; i <= Math.min(8, avantis.mono.auxCount); i++) {
+		dialPresets.push(`dial_fader_mono_aux_${i}`)
+		dialPresets.push(`dial_send_in1_mono_aux_${i}`)
 	}
 
 	const colorPresets: string[] = ['channel_1_name']
@@ -851,6 +1012,18 @@ export function GetPresetSections(
 					type: 'simple',
 					name: 'Global Tempo',
 					presets: ['global_tap_tempo', 'global_set_tempo_bpm'],
+				},
+			],
+		},
+		{
+			id: 'dials',
+			name: 'Dials (Stream Deck+)',
+			definitions: [
+				{
+					id: 'dials-group',
+					type: 'simple',
+					name: 'Dials (Stream Deck+)',
+					presets: dialPresets,
 				},
 			],
 		},
