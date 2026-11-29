@@ -1,6 +1,7 @@
 import {
 	type CompanionActionDefinition,
 	type CompanionActionDefinitions,
+	type CompanionActionSchemaWithoutResult,
 	type CompanionActionEvent,
 	type CompanionActionSchema,
 	type CompanionOptionValues,
@@ -31,7 +32,9 @@ type ChoiceGroup = {
 	values: DropdownChoice[]
 }
 
-export type ActionsSchema = Record<string, CompanionActionSchema<CompanionOptionValues>>
+export type ActionsSchema = Record<string, CompanionActionSchema<CompanionOptionValues, void>>
+
+type ActionDefinition = CompanionActionDefinition<CompanionActionSchemaWithoutResult<CompanionOptionValues>>
 
 function buildChoices(name: string, key: string, quantity: number, offset: number): ChoiceGroup {
 	const values: DropdownChoice[] = []
@@ -68,7 +71,7 @@ function resolvedSceneValue(value: unknown): string {
 }
 
 export function UpdateActions(self: ModuleInstance): void {
-	const actions: CompanionActionDefinitions = {}
+	const actions: CompanionActionDefinitions<ActionsSchema> = {}
 	const avantis = avantisConfig.config
 	const capacities = getChannelCapacities(self.config)
 
@@ -119,7 +122,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		),
 	]
 
-	const muteActionBuilder = (label: string, choice: ChoiceGroup): CompanionActionDefinition => ({
+	const muteActionBuilder = (label: string, choice: ChoiceGroup): ActionDefinition => ({
 		name: label,
 		description: `Mute, unmute, or toggle one ${choice.name.toLowerCase()}.`,
 		options: [
@@ -149,7 +152,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		callback: (action) => dispatchAction(self, action),
 	})
 
-	const faderActionBuilder = (label: string, choice: ChoiceGroup): CompanionActionDefinition => ({
+	const faderActionBuilder = (label: string, choice: ChoiceGroup): ActionDefinition => ({
 		name: label,
 		description: `Set one ${choice.name.toLowerCase()} fader to an exact level, optionally fading over time.`,
 		options: [
@@ -181,7 +184,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		callback: (action) => dispatchAction(self, action),
 	})
 
-	const relativeFaderActionBuilder = (label: string, choice: ChoiceGroup): CompanionActionDefinition => ({
+	const relativeFaderActionBuilder = (label: string, choice: ChoiceGroup): ActionDefinition => ({
 		name: label,
 		description: `Move one ${choice.name.toLowerCase()} fader up or down by a relative dB amount.`,
 		options: [
@@ -272,7 +275,7 @@ export function UpdateActions(self: ModuleInstance): void {
 			},
 		] satisfies CompanionActionDefinition['options']
 
-	const faderAdjustActionBuilder = (label: string, choice: ChoiceGroup): CompanionActionDefinition => ({
+	const faderAdjustActionBuilder = (label: string, choice: ChoiceGroup): ActionDefinition => ({
 		name: label,
 		description: `Move one ${choice.name.toLowerCase()} fader by a signed dB amount, with limits and an unknown-level policy.`,
 		options: [
@@ -293,7 +296,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		label: string,
 		srcChoice: ChoiceGroup,
 		destChoice: ChoiceGroup,
-	): CompanionActionDefinition => ({
+	): ActionDefinition => ({
 		name: label,
 		description: `Move one ${srcChoice.name.toLowerCase()} send to a ${destChoice.name.toLowerCase()} by a signed dB amount.`,
 		options: [
@@ -322,7 +325,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		label: string,
 		srcChoice: ChoiceGroup,
 		destChoice: ChoiceGroup,
-	): CompanionActionDefinition => ({
+	): ActionDefinition => ({
 		name: label,
 		description: `Set the send level from one or more ${srcChoice.name.toLowerCase()}s to a ${destChoice.name.toLowerCase()}.`,
 		options: [
@@ -358,7 +361,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		label: string,
 		srcChoice: ChoiceGroup,
 		destChoice: ChoiceGroup,
-	): CompanionActionDefinition => ({
+	): ActionDefinition => ({
 		name: label,
 		description: `Set a send level from one ${srcChoice.name.toLowerCase()} to a ${destChoice.name.toLowerCase()} using the legacy numbered scale.`,
 		options: [
@@ -396,7 +399,7 @@ export function UpdateActions(self: ModuleInstance): void {
 		srcChoice: ChoiceGroup,
 		destId: string,
 		destChoice: ChoiceGroup,
-	): CompanionActionDefinition => ({
+	): ActionDefinition => ({
 		name: label,
 		description: `Assign or unassign one ${srcChoice.name.toLowerCase()} to the selected ${destChoice.name.toLowerCase()} destinations.`,
 		options: [

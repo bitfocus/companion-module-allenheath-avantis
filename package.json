@@ -1,6 +1,6 @@
 {
   "name": "allenheath-avantis",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "type": "module",
   "keywords": [
     "Software",
@@ -31,7 +31,7 @@
     "yarn": "^4"
   },
   "dependencies": {
-    "@companion-module/base": "2.0.4"
+    "@companion-module/base": "2.2.2"
   },
   "devDependencies": {
     "@companion-module/tools": "^3.1.0",
