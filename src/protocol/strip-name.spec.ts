@@ -3,11 +3,17 @@ import { describe, it } from 'node:test'
 import { buildStripNameMessage, encodeStripName } from './strip-name.js'
 
 void describe('Avantis strip name protocol', () => {
-	void it('encodes printable names up to eight characters', () => {
+	void it('drops unsupported characters before keeping eight', () => {
 		assert.deepEqual(encodeStripName('Vox é$12345'), {
-			bytes: [0x56, 0x6f, 0x78, 0x20, 0x24, 0x31, 0x32],
-			transmittedName: 'Vox $12',
+			bytes: [0x56, 0x6f, 0x78, 0x20, 0x24, 0x31, 0x32, 0x33],
+			transmittedName: 'Vox $123',
 		})
+		assert.equal(encodeStripName('Café Band').transmittedName, 'Caf Band')
+	})
+
+	void it('allows an intentionally empty name but refuses one with no supported characters', () => {
+		assert.deepEqual(encodeStripName(''), { bytes: [], transmittedName: '' })
+		assert.throws(() => encodeStripName('éééé'), RangeError)
 	})
 
 	void it('encodes input, mono bus, and stereo bus writes', () => {

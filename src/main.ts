@@ -36,6 +36,8 @@ import {
 import { buildSceneStateSyncMessages, parseSceneNameFrame, parseSceneStateFrame } from './protocol/scene-sync.js'
 import { buildSceneDirectoryNameRequest, parseSceneDirectoryNameFrame } from './protocol/scene-directory.js'
 import { parseRawMidiHex } from './protocol/raw-midi.js'
+import { midiBaseOffset, midiDataByte } from './protocol/midi-values.js'
+import { ahNetFrameEnd } from './protocol/ahnet-framing.js'
 import { faderVariableId } from './protocol/fader-variable.js'
 import {
 	adjustLevel,
@@ -52,6 +54,7 @@ import {
 	buildGlobalTempoBpmMessage,
 	buildGlobalTempoSyncMessages,
 	GLOBAL_TEMPO_RESET_MS,
+	globalTempoDisplayBpm,
 	globalTempoPeriodToBpm,
 	parseGlobalTempoFrame,
 } from './protocol/global-tempo.js'
@@ -188,6 +191,9 @@ const AHNET_PORT = 51321
 const CONNECTION_ATTEMPT_TIMEOUT_MS = 8000
 const COMMAND_HEALTH_PROBE_INTERVAL_MS = 15000
 const COMMAND_HEALTH_PROBE_TIMEOUT_MS = 5000
+// The first check after connecting gets longer: a console that is still starting
+// up may accept the connection before it answers commands.
+const FIRST_COMMAND_HEALTH_PROBE_TIMEOUT_MS = 10000
 // Targeted AH-Net messages are small (the largest captured state record is far
 // below this limit). Do not allow a damaged stream without an F7 terminator to
 // retain unbounded memory.
@@ -195,6 +201,10 @@ const MAX_AHNET_INCOMPLETE_FRAME_BYTES = 64 * 1024
 // Commands pressed during a routine AH-Net lease renewal are held briefly and
 // sent once the new session is acknowledged, instead of being dropped.
 const MAX_HELD_AHNET_COMMANDS = 32
+// Scene-directory replies carry no scene index, so after a timed-out request the
+// next request waits this long: a late reply then arrives while nothing is
+// pending and is discarded instead of being stored under the next scene.
+const SCENE_DIRECTORY_LATE_REPLY_GRACE_MS = 2000
 const HELD_AHNET_COMMAND_MAX_AGE_MS = 2500
 const SysExHeader = [0xf0, 0x00, 0x00, 0x1a, 0x50, 0x10, 0x01, 0x00]
 const configFields = GetConfigFields()
@@ -215,6 +225,15 @@ type AdjustOptions = {
 type SendAdjustOptions = Omit<AdjustOptions, 'channel'> & {
 	srcChannel: string | number
 	destChannel: number
+}
+
+/** A name-based queue pressed before the scene-name directory finished loading. */
+type PendingNamedSceneSequence = {
+	names: string[]
+	skipInvalid: boolean
+	initialDelayMs: number
+	intervalMs: number
+	notBeforeConnection: number
 }
 
 type PendingSceneSequence = {
@@ -260,6 +279,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	commandHealthProbeTimer?: NodeJS.Timeout
 	commandHealthProbeTimeout?: NodeJS.Timeout
 	commandHealthProbeSocket?: net.Socket
+	/** The command socket whose console has answered a health probe; only then is it reported online. */
+	commandVerifiedSocket?: net.Socket
 	stateVerificationTimers: NodeJS.Timeout[] = []
 	ahNetRenewalInProgress = false
 	heldAhNetCommands: Array<{ command: Buffer; description: string; heldAt: number; onDrop?: () => void }> = []
@@ -287,6 +308,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	pendingSceneDirectoryIndex?: number
 	sceneDirectoryNextIndex = 0
 	sceneDirectoryConsecutiveTimeouts = 0
+	sceneDirectoryInProgress = false
+	sceneDirectoryReady = false
+	pendingNamedSceneSequence?: PendingNamedSceneSequence
 	sceneDirectoryTimer?: NodeJS.Timeout
 	sceneDirectoryResponseTimer?: NodeJS.Timeout
 	virtualSoundcheckMode: VirtualSoundcheckModeName = 'Unknown'
@@ -477,17 +501,18 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				if (this.tcpSocket !== socket) return
 				socket.setTimeout(0)
 				this.connectionSerial++
-				this.commandReconnectAttempt = 0
-				this.log('debug', `TCP Connected to ${this.config.host}`)
-				this.updateStatus(InstanceStatus.Ok)
-				this.setCommandConnectionState('Ready')
-				this.setConnectionVariables(true, 'Connected')
+				this.log('debug', `TCP Connected to ${this.config.host}; checking that the console answers`)
+				// Commands can be sent now, but report "online" only once the console answers
+				// the first health probe, sent immediately.
+				this.updateStatus(InstanceStatus.Connecting)
+				this.setCommandConnectionState('Synchronizing')
+				this.setConnectionVariables(false, 'Connecting')
 				this.clearReconnectTimer()
 				// A working command connection is a useful opportunity to restore an
 				// unavailable AH-Net session without waiting for its current backoff.
 				if (!this.ahNetSocket) this.initAhNet(this.ahNetReconnectTimer ? 'recovery' : 'initial')
 				this.processSceneQueue()
-				this.scheduleCommandHealthProbe(socket)
+				this.scheduleCommandHealthProbe(socket, 0)
 			})
 
 			socket.on('close', () => {
@@ -515,7 +540,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		delete this.commandHealthProbeSocket
 	}
 
-	scheduleCommandHealthProbe(socket: net.Socket): void {
+	scheduleCommandHealthProbe(socket: net.Socket, delayMs = COMMAND_HEALTH_PROBE_INTERVAL_MS): void {
+		const timeoutMs =
+			this.commandVerifiedSocket === socket ? COMMAND_HEALTH_PROBE_TIMEOUT_MS : FIRST_COMMAND_HEALTH_PROBE_TIMEOUT_MS
 		this.clearCommandHealthMonitor()
 		if (this.tcpSocket !== socket || socket.destroyed || !this.connectionLifecycleActive) return
 		this.commandHealthProbeTimer = setTimeout(() => {
@@ -542,8 +569,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				if (this.commandHealthProbeSocket !== socket || this.tcpSocket !== socket || socket.destroyed) return
 				this.log('warn', 'MIDI/TCP health probe timed out; reconnecting command connection')
 				this.retireCommandSocket(socket)
-			}, COMMAND_HEALTH_PROBE_TIMEOUT_MS)
-		}, COMMAND_HEALTH_PROBE_INTERVAL_MS)
+			}, timeoutMs)
+		}, delayMs)
 	}
 
 	acknowledgeCommandHealthProbe(reply: ReturnType<typeof parseChannelInfoReply>): void {
@@ -552,6 +579,16 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const socket = this.commandHealthProbeSocket
 		if (!socket || this.tcpSocket !== socket) return
 		this.clearCommandHealthMonitor()
+		if (this.commandVerifiedSocket !== socket) {
+			this.commandVerifiedSocket = socket
+			// Reconnect backoff resets only once the console actually answers, so a
+			// console that accepts connections but stays silent is retried more slowly.
+			this.commandReconnectAttempt = 0
+			this.log('debug', 'Console answered; command connection is online')
+			this.updateStatus(InstanceStatus.Ok)
+			this.setCommandConnectionState('Ready')
+			this.setConnectionVariables(true, 'Connected')
+		}
 		this.scheduleCommandHealthProbe(socket)
 	}
 
@@ -940,11 +977,11 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.checkFeedbacks('virtual_soundcheck_mode')
 	}
 
-	destroyAhNetConnection(markUnknown: boolean, preserveDiscovery = false): void {
+	destroyAhNetConnection(markUnknown: boolean, preserveDiscovery = false, preserveSceneDirectory = false): void {
 		this.dropHeldAhNetCommands('console synchronization was restarted')
 		this.clearAhNetLeaseRenewalTimer()
 		this.clearStateVerificationTimers()
-		this.clearSceneDirectorySync()
+		this.clearSceneDirectorySync(preserveSceneDirectory)
 		this.clearUfxBypassSyncTimer()
 		if (this.ahNetSocket) {
 			const socket = this.ahNetSocket
@@ -1067,7 +1104,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 	setGlobalTempoPeriod(periodMs: number): void {
 		if (!Number.isInteger(periodMs) || periodMs <= 0) return
-		this.globalTempoBpm = Number(globalTempoPeriodToBpm(periodMs).toFixed(1))
+		this.globalTempoBpm = globalTempoDisplayBpm(globalTempoPeriodToBpm(periodMs))
 		this.setVariableValues({ global_tempo_bpm: this.globalTempoBpm })
 	}
 
@@ -1086,18 +1123,20 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			}
 		}
 		if (!this.writeAhNetCommand(message, `set Global Tempo to ${bpm.toFixed(1)} BPM`, restore)) return
-		this.globalTempoBpm = Number(bpm.toFixed(1))
+		this.globalTempoBpm = globalTempoDisplayBpm(bpm)
 		this.setVariableValues({ global_tempo_bpm: this.globalTempoBpm })
 		this.scheduleStateVerification([buildGlobalTempoSyncMessages()[1]])
 	}
 
 	initAhNet(mode: AhNetStartMode = 'initial'): void {
 		if (!this.connectionLifecycleActive) return
+		// With scene-name loading switched off, a waiting name queue resolves against what is known now.
+		if (!shouldRetrieveAllSceneNames(this.config)) this.releasePendingNamedSceneSequence()
 		const isLeaseRenewal = mode === 'renewal'
 		this.clearAhNetReconnectTimer()
 		// Renewal and recovery keep the discovered manager families (validated in RC12
 		// power-loss recovery); only a first start rediscovers them.
-		this.destroyAhNetConnection(false, mode !== 'initial')
+		this.destroyAhNetConnection(false, mode !== 'initial', isLeaseRenewal)
 		this.ahNetRenewalInProgress = isLeaseRenewal
 		this.ahNetSessionMode = mode
 		this.ahNetFaderChannelsByHandle.clear()
@@ -1106,6 +1145,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.pendingInitialConsoleFaderSync.clear()
 		this.initialFaderSyncRetryCount = 0
 		if (mode === 'initial') {
+			// A first start or new settings: name queues wait until this console's names have loaded.
+			this.sceneDirectoryReady = false
 			this.setUfxGlobalKey(undefined)
 			this.setUfxGlobalScale(undefined)
 			this.setMuteGroupsUnknown()
@@ -1278,6 +1319,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				} else if (syncState && !isLeaseRenewal) {
 					this.startSceneDirectorySyncAfter(750)
 				}
+				// A renewal interrupts an unfinished scene-name read; continue where it stopped,
+				// or start one if the names have never loaded on this session.
+				if (isLeaseRenewal && syncState) {
+					if (this.sceneDirectoryInProgress) this.startSceneDirectorySyncAfter(metadataSyncStartDelay + 250, true)
+					else if (!this.sceneDirectoryReady) this.startSceneDirectorySyncAfter(metadataSyncStartDelay + 250)
+				}
 				// Strip names and colours follow operational state and fader subscriptions.
 				if (syncState) {
 					const colorSyncStartDelay = this.scheduleAhNetMessages(
@@ -1425,15 +1472,18 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	/** Starts the scene-name directory read on the AH-Net session, independent of the command connection. */
-	startSceneDirectorySyncAfter(delay: number): void {
+	startSceneDirectorySyncAfter(delay: number, resume = false): void {
 		if (this.ahNetSceneDirectoryStartTimer) clearTimeout(this.ahNetSceneDirectoryStartTimer)
 		this.ahNetSceneDirectoryStartTimer = setTimeout(() => {
 			delete this.ahNetSceneDirectoryStartTimer
-			this.scheduleSceneDirectorySync()
+			if (resume) this.requestNextSceneDirectoryName()
+			else this.scheduleSceneDirectorySync()
 		}, delay)
 	}
 
-	clearSceneDirectorySync(): void {
+	/** Stops the scene-name read; `preserveProgress` keeps its position so a renewal can resume it. */
+	clearSceneDirectorySync(preserveProgress = false): void {
+		const resumeIndex = this.pendingSceneDirectoryIndex ?? this.sceneDirectoryNextIndex
 		if (this.ahNetSceneDirectoryStartTimer) clearTimeout(this.ahNetSceneDirectoryStartTimer)
 		delete this.ahNetSceneDirectoryStartTimer
 		if (this.sceneDirectoryTimer) clearTimeout(this.sceneDirectoryTimer)
@@ -1441,13 +1491,19 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		delete this.sceneDirectoryTimer
 		delete this.sceneDirectoryResponseTimer
 		delete this.pendingSceneDirectoryIndex
+		if (preserveProgress) {
+			if (this.sceneDirectoryInProgress) this.sceneDirectoryNextIndex = resumeIndex
+			return
+		}
 		this.sceneDirectoryNextIndex = 0
 		this.sceneDirectoryConsecutiveTimeouts = 0
+		this.sceneDirectoryInProgress = false
 	}
 
 	startSceneDirectorySync(): void {
 		this.clearSceneDirectorySync()
 		if (!shouldRetrieveAllSceneNames(this.config)) return
+		this.sceneDirectoryInProgress = true
 		this.requestNextSceneDirectoryName()
 	}
 
@@ -1470,6 +1526,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const retrievalLimit = getSceneNameRetrievalLimit(this.config)
 		if (this.sceneDirectoryNextIndex >= retrievalLimit) {
 			this.log('debug', `Scene directory synchronization completed (${retrievalLimit} slots)`)
+			this.finishSceneDirectorySync()
 			return
 		}
 
@@ -1484,15 +1541,29 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			this.sceneDirectoryConsecutiveTimeouts++
 			if (this.sceneDirectoryConsecutiveTimeouts >= 3) {
 				this.log('error', 'Scene directory synchronization stopped after three consecutive response timeouts')
+				this.finishSceneDirectorySync()
 				return
 			}
-			this.sceneDirectoryTimer = setTimeout(() => this.requestNextSceneDirectoryName(), 20)
+			this.sceneDirectoryTimer = setTimeout(() => {
+				delete this.sceneDirectoryTimer
+				this.requestNextSceneDirectoryName()
+			}, SCENE_DIRECTORY_LATE_REPLY_GRACE_MS)
 		}, 1000)
+	}
+
+	/** Marks the read finished (complete, or stopped after timeouts) and releases a waiting name queue. */
+	finishSceneDirectorySync(): void {
+		this.sceneDirectoryInProgress = false
+		this.sceneDirectoryReady = true
+		this.releasePendingNamedSceneSequence()
 	}
 
 	applySceneDirectoryName(name: string): void {
 		const sceneIndex = this.pendingSceneDirectoryIndex
-		if (sceneIndex === undefined) return
+		if (sceneIndex === undefined) {
+			this.log('debug', 'Ignored a scene-name reply that arrived after its request timed out')
+			return
+		}
 		if (this.sceneDirectoryResponseTimer) clearTimeout(this.sceneDirectoryResponseTimer)
 		delete this.sceneDirectoryResponseTimer
 		delete this.pendingSceneDirectoryIndex
@@ -1758,7 +1829,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				continue
 			}
 
-			const end = this.ahNetReceiveBuffer.indexOf(0xf7, 1)
+			const end = ahNetFrameEnd(this.ahNetReceiveBuffer)
 			if (end < 0) return
 
 			const frame = this.ahNetReceiveBuffer.subarray(0, end + 1)
@@ -2228,10 +2299,21 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	action(action: ActionExecution): void {
+		try {
+			this.runAction(action)
+		} catch (error) {
+			if (!(error instanceof RangeError)) throw error
+			// A bad option or setting is refused rather than sent as a wrong or zero value.
+			this.log('error', `Did not run '${action.action}': ${error.message}`)
+		}
+	}
+
+	runAction(action: ActionExecution): void {
 		const opt = action.options
 		let bufferCommands: Buffer[] = []
-		const midiBase = (this.config.midiBase ?? 1) - 1
 		const usesAhNet = ['virtual_soundcheck_mode', 'ufx_global_key', 'ufx_global_scale'].includes(action.action)
+		// AH-Net actions don't use MIDI channels, so a bad base-channel setting can't block them.
+		const midiBase = usesAhNet ? 0 : midiBaseOffset(this.config.midiBase)
 		if (!usesAhNet && !this.isCommandConnectionReady()) {
 			this.log('warn', `Cannot run '${action.action}': the Avantis MIDI/TCP command connection is not ready`)
 			return
@@ -2503,7 +2585,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	buildMuteCommand(opt: { channel: number; mute: string | boolean }, midiOffset: number): Buffer[] {
-		const channel = Number(opt.channel)
+		const channel = midiDataByte(opt.channel, 'Channel')
 		const key = `${midiOffset}:${channel}`
 		const muteState =
 			opt.mute === 'toggle'
@@ -2704,8 +2786,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	fadeFaderCommand(opt: { level: string; channel: number }, midiOffset: number, fadeDuration: number): void {
-		const targetLevel = parseInt(opt.level)
-		const channel = Number(opt.channel)
+		const targetLevel = midiDataByte(opt.level, 'Fader level')
+		const channel = midiDataByte(opt.channel, 'Channel')
 		const key = `${midiOffset}:${channel}`
 		const startLevel = this.faderLevelCache[key]
 
@@ -2741,8 +2823,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	buildFaderCommand(opt: { level: string; channel: number }, midiOffset: number): Buffer[] {
-		const faderLevel = parseInt(opt.level)
-		const channel = Number(opt.channel)
+		const faderLevel = midiDataByte(opt.level, 'Fader level')
+		const channel = midiDataByte(opt.channel, 'Channel')
 
 		return [
 			Buffer.from([
@@ -2760,9 +2842,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	sendFaderLevel(opt: { level: string; channel: number }, midiOffset: number): boolean {
-		const faderLevel = parseInt(opt.level)
-		const channel = Number(opt.channel)
 		const command = this.buildFaderCommand(opt, midiOffset)[0]
+		const faderLevel = midiDataByte(opt.level, 'Fader level')
+		const channel = midiDataByte(opt.channel, 'Channel')
 		if (!this.writeCommand(command, `fader channel ${channel + 1}`)) return false
 		this.faderLevelCache[`${midiOffset}:${channel}`] = faderLevel
 		this.updateFaderLevelVariable(midiOffset, channel, faderLevel)
@@ -2775,6 +2857,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		isDca: boolean,
 	): Buffer[] {
 		const routingCmds: Buffer[] = []
+		const channel = midiDataByte(opt.channel, 'Channel')
 		const groups = isDca ? (opt.dcaGroup ?? []) : (opt.muteGroup ?? [])
 
 		for (const groupCode of groups) {
@@ -2793,7 +2876,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				Buffer.from([
 					0xb0 + midiOffset,
 					0x63,
-					opt.channel,
+					channel,
 					0xb0 + midiOffset,
 					0x62,
 					0x40,
@@ -2954,6 +3037,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		initialDelayMs: number,
 		intervalMs: number,
 		alwaysWaitForNextConnection: boolean,
+		decidedTiming?: { initialDelayMs: number; notBeforeConnection: number },
 	): void {
 		let scenes: number[]
 		try {
@@ -2968,22 +3052,35 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			return
 		}
 
-		const connected = this.isCommandConnectionReady()
 		// There is intentionally only one pending sequence. A newer operator choice
 		// supersedes any scenes that have not yet been sent from the previous one.
+		const timing = decidedTiming ?? this.sceneQueueTiming(initialDelayMs, alwaysWaitForNextConnection)
+		delete this.pendingNamedSceneSequence
 		this.clearSceneSequenceTimer()
 		this.pendingSceneSequences = []
 		this.pendingSceneSequences.push({
 			scenes,
 			nextIndex: 0,
-			initialDelayMs:
-				connected && !alwaysWaitForNextConnection ? 0 : Math.max(0, Math.min(120000, Math.round(initialDelayMs || 0))),
+			initialDelayMs: timing.initialDelayMs,
 			intervalMs: Math.max(100, Math.min(60000, Math.round(intervalMs || 1000))),
-			notBeforeConnection:
-				alwaysWaitForNextConnection || !connected ? this.connectionSerial + 1 : this.connectionSerial,
+			notBeforeConnection: timing.notBeforeConnection,
 		})
 		this.updateSceneQueueVariables()
 		this.processSceneQueue()
+	}
+
+	/** Decides a queue's start delay and connection gate at the moment the operator presses it. */
+	sceneQueueTiming(
+		initialDelayMs: number,
+		alwaysWaitForNextConnection: boolean,
+	): { initialDelayMs: number; notBeforeConnection: number } {
+		const connected = this.isCommandConnectionReady()
+		return {
+			initialDelayMs:
+				connected && !alwaysWaitForNextConnection ? 0 : Math.max(0, Math.min(120000, Math.round(initialDelayMs || 0))),
+			notBeforeConnection:
+				alwaysWaitForNextConnection || !connected ? this.connectionSerial + 1 : this.connectionSerial,
+		}
 	}
 
 	queueSceneNameSequence(
@@ -2992,6 +3089,51 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		intervalMs: number,
 		alwaysWaitForNextConnection: boolean,
 		skipInvalid = false,
+	): void {
+		if (shouldRetrieveAllSceneNames(this.config) && !this.sceneDirectoryReady) {
+			// Names cannot be matched until the console's scene list has loaded for the first
+			// time (after start-up or a settings change). Hold this queue, replacing any older
+			// one. Once loaded, names stay usable through outages, so live presses never wait.
+			this.clearSceneSequenceTimer()
+			this.pendingSceneSequences = []
+			this.pendingNamedSceneSequence = {
+				names: [...values],
+				skipInvalid,
+				intervalMs,
+				...this.sceneQueueTiming(initialDelayMs, alwaysWaitForNextConnection),
+			}
+			this.log('info', `Scene names are still loading; queued ${values.join(', ')} will run once they are ready`)
+			this.updateSceneQueueVariables()
+			return
+		}
+		this.resolveAndQueueSceneNames(values, initialDelayMs, intervalMs, alwaysWaitForNextConnection, skipInvalid)
+	}
+
+	releasePendingNamedSceneSequence(): void {
+		const pending = this.pendingNamedSceneSequence
+		if (!pending) return
+		delete this.pendingNamedSceneSequence
+		this.resolveAndQueueSceneNames(
+			pending.names,
+			pending.initialDelayMs,
+			pending.intervalMs,
+			false,
+			pending.skipInvalid,
+			{
+				initialDelayMs: pending.initialDelayMs,
+				notBeforeConnection: pending.notBeforeConnection,
+			},
+		)
+		this.updateSceneQueueVariables()
+	}
+
+	resolveAndQueueSceneNames(
+		values: string[],
+		initialDelayMs: number,
+		intervalMs: number,
+		alwaysWaitForNextConnection: boolean,
+		skipInvalid: boolean,
+		decidedTiming?: { initialDelayMs: number; notBeforeConnection: number },
 	): void {
 		let scenes: number[]
 		try {
@@ -3005,7 +3147,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			this.log('error', error instanceof Error ? error.message : String(error))
 			return
 		}
-		this.queueSceneSequence(scenes.map(String), initialDelayMs, intervalMs, alwaysWaitForNextConnection)
+		this.queueSceneSequence(scenes.map(String), initialDelayMs, intervalMs, alwaysWaitForNextConnection, decidedTiming)
 	}
 
 	scheduleStateVerification(messages: Buffer[]): void {
@@ -3061,6 +3203,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	clearSceneQueue(): void {
 		this.clearSceneSequenceTimer()
 		this.pendingSceneSequences = []
+		delete this.pendingNamedSceneSequence
 		this.updateSceneQueueVariables()
 	}
 
@@ -3069,11 +3212,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			(total, sequence) => total + sequence.scenes.length - sequence.nextIndex,
 			0,
 		)
+		const waitingNames = this.pendingNamedSceneSequence?.names
 		this.setVariableValues({
-			queued_scene_count: remainingScenes,
-			queued_scenes: this.pendingSceneSequences
-				.flatMap((sequence) => sequence.scenes.slice(sequence.nextIndex))
-				.join(', '),
+			queued_scene_count: waitingNames?.length ?? remainingScenes,
+			queued_scenes:
+				waitingNames?.join(', ') ??
+				this.pendingSceneSequences.flatMap((sequence) => sequence.scenes.slice(sequence.nextIndex)).join(', '),
 		})
 	}
 
@@ -3116,8 +3260,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	buildChannelColorCommand(opt: { channel: string; color: string }, midiOffset: number): Buffer[] {
-		const channel = parseInt(opt.channel)
-		const color = parseInt(opt.color)
+		const channel = midiDataByte(opt.channel, 'Channel')
+		const color = midiDataByte(opt.color, 'Colour')
 		this.inputColorCache[channel] = color
 		this.setVariableValues({ [`input_color_${channel + 1}`]: CHANNEL_COLOR_LABELS[color] ?? 'Unknown' })
 		return [Buffer.from([...SysExHeader, 0x00 + midiOffset, 0x06, channel, color, 0xf7])]
@@ -3130,15 +3274,16 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		destMidiChnl: number,
 	): Buffer[] {
 		const sourceChannels = Array.isArray(opt.srcChannel) ? opt.srcChannel : [opt.srcChannel]
-		const level = parseInt(opt.level)
+		const destination = midiDataByte(opt.destChannel, 'Destination')
+		const level = midiDataByte(opt.level, 'Send level')
+		const sources = sourceChannels.map((sourceChannel) => midiDataByte(sourceChannel, 'Source channel'))
 
-		return sourceChannels.map((sourceChannel) => {
-			const source = parseInt(String(sourceChannel))
+		return sources.map((source) => {
 			this.updateSendLevel(
-				`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`,
+				`${srcMidiChnl}:${source}:${destMidiChnl}:${destination}`,
 				source,
 				destMidiChnl,
-				opt.destChannel,
+				destination,
 				level,
 			)
 
@@ -3148,7 +3293,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				0x0d,
 				source,
 				baseMidi + destMidiChnl,
-				opt.destChannel,
+				destination,
 				level,
 				0xf7,
 			])
@@ -3183,15 +3328,17 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			'0x69',
 			'0x6B',
 		]
-		const levelAsHexString = levelMap[opt['level-int']] ?? '0x00'
-		const source = parseInt(String(opt.srcChannel))
+		// Out-of-range numbers used to fall back to 0x00 (send off); refuse them instead.
+		const levelAsHexString = levelMap[midiDataByte(opt['level-int'], 'Send level number', levelMap.length - 1)]
+		const source = midiDataByte(opt.srcChannel, 'Source channel')
+		const destination = midiDataByte(opt.destChannel, 'Destination')
 		const level = parseInt(levelAsHexString)
 
 		this.updateSendLevel(
-			`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`,
+			`${srcMidiChnl}:${source}:${destMidiChnl}:${destination}`,
 			source,
 			destMidiChnl,
-			opt.destChannel,
+			destination,
 			level,
 		)
 
@@ -3202,7 +3349,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				0x0d,
 				source,
 				baseMidi + destMidiChnl,
-				opt.destChannel,
+				destination,
 				level,
 				0xf7,
 			]),

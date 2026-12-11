@@ -66,7 +66,7 @@ void describe('immediate AH-Net write feedback', () => {
 
 		instance.setGlobalTempoBpm('123.4')
 
-		assert.equal(instance.globalTempoBpm, 123.5)
-		assert.deepEqual(instance.variableUpdates, [{ global_tempo_bpm: 123.5 }])
+		assert.equal(instance.globalTempoBpm, 123.4)
+		assert.deepEqual(instance.variableUpdates, [{ global_tempo_bpm: 123.4 }])
 	})
 })

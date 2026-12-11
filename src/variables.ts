@@ -37,7 +37,10 @@ export function UpdateVariableDefinitions(self: ModuleInstance, setInitialValues
 	definitions['queued_scene_count'] = { name: 'Queued Scene Recall Count' }
 	definitions['queued_scenes'] = { name: 'Queued Scene Numbers' }
 	const commandConnected =
-		self.tcpSocket !== undefined && !self.tcpSocket.destroyed && self.tcpSocket.readyState === 'open'
+		self.tcpSocket !== undefined &&
+		self.commandVerifiedSocket === self.tcpSocket &&
+		!self.tcpSocket.destroyed &&
+		self.tcpSocket.readyState === 'open'
 	initialValues['online'] = commandConnected
 	initialValues['connection_status'] = commandConnected ? 'Connected' : 'Disconnected'
 	initialValues['command_connection_state'] = self.commandConnectionState ?? (commandConnected ? 'Ready' : 'Offline')

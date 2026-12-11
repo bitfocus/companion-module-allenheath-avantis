@@ -176,6 +176,7 @@ void describe('AH-Net renewal and recovery', () => {
 	void it('rediscovers hardware and scene names on recovery but not on renewal', (context) => {
 		const { instance, writes, logs, variables, start } = harness(context)
 		const discovery = buildHardwareStatusDiscoveryMessages()[0]
+		instance.sceneDirectoryReady = true // names already loaded on this session
 
 		start('renewal')
 		acknowledge(instance)
@@ -217,6 +218,28 @@ void describe('AH-Net renewal and recovery', () => {
 		start('recovery')
 		acknowledge(instance)
 		instance.clearCommandSessionTimers()
+		context.mock.timers.tick(5000)
+		assert.ok(logs.includes('scene directory sync scheduled'))
+	})
+
+	void it('continues an unfinished scene-name read after a renewal', (context) => {
+		const { instance, logs, start } = harness(context)
+		instance.sceneDirectoryInProgress = true
+		instance.sceneDirectoryNextIndex = 40
+		instance.requestNextSceneDirectoryName = () => logs.push(`resumed at ${instance.sceneDirectoryNextIndex}`)
+		start('renewal')
+		acknowledge(instance)
+		context.mock.timers.tick(5000)
+		assert.ok(logs.includes('resumed at 40'))
+		assert.equal(logs.includes('scene directory sync scheduled'), false)
+	})
+
+	void it('starts a scene-name read on renewal if the names never loaded', (context) => {
+		const { instance, logs, start } = harness(context)
+		instance.sceneDirectoryReady = false
+		instance.sceneDirectoryInProgress = false
+		start('renewal')
+		acknowledge(instance)
 		context.mock.timers.tick(5000)
 		assert.ok(logs.includes('scene directory sync scheduled'))
 	})

@@ -187,13 +187,13 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 	feedbacks['online'] = {
 		type: 'boolean',
 		name: 'Console Online',
-		description: 'Change button style while the Avantis MIDI/TCP command connection is ready',
+		description: 'Change button style while the Avantis console is answering over MIDI/TCP',
 		defaultStyle: {
 			bgcolor: combineRgb(0, 150, 0),
 			color: combineRgb(255, 255, 255),
 		},
 		options: [],
-		callback: () => self.tcpSocket?.readyState === 'open',
+		callback: () => self.commandOnline === true,
 	}
 
 	feedbacks['last_scene'] = {

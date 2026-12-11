@@ -13,12 +13,19 @@ export type EncodedStripName = {
 export function encodeStripName(name: string): { bytes: number[]; transmittedName: string } {
 	const bytes: number[] = []
 	let transmittedName = ''
-	for (const character of name.slice(0, 8)) {
+	// Drop unsupported characters first, then keep up to eight, so a name like
+	// "Café Band" uses all eight console characters ("Caf Band").
+	for (const character of name) {
+		if (bytes.length === 8) break
 		const byte = character.codePointAt(0)
 		if (byte !== undefined && byte >= 0x20 && byte <= 0x7e) {
 			bytes.push(byte)
 			transmittedName += character
 		}
+	}
+	if (name.length > 0 && bytes.length === 0) {
+		// Only an intentionally empty name may clear a strip name on the console.
+		throw new RangeError('Strip name has no supported characters (letters, numbers, spaces and common symbols)')
 	}
 	return { bytes, transmittedName }
 }

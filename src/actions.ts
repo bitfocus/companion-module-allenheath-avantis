@@ -383,7 +383,7 @@ export function UpdateActions(self: ModuleInstance): void {
 			},
 			{
 				type: 'number',
-				label: 'Level (0-20)',
+				label: 'Level (0-19)',
 				id: 'level-int',
 				default: 0,
 				min: 0,
@@ -729,7 +729,7 @@ export function UpdateActions(self: ModuleInstance): void {
 				useVariables: true,
 				description: 'Enter complete scene names separated by commas. Example: Sunday AM, Lobby, Overflow',
 				tooltip:
-					'Requires Console Sync and Retrieve Scene Names. Every name is validated before the queue is replaced or any scene is recalled. Scene names cannot contain commas.',
+					'Requires Console Sync and Retrieve Scene Names. If scene names have not loaded yet (after start-up or a settings change), the queue waits and runs once they are ready. Every name is validated before any scene is recalled. Scene names cannot contain commas.',
 			},
 			{
 				type: 'number',

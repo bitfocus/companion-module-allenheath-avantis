@@ -49,7 +49,7 @@ Scene-name retrieval is optional. Choose the highest scene number to load, up to
 
 **Recall or Queue Sequence** accepts an unlimited comma-separated list such as `12, 25, 40`. When connected, recalls begin immediately with the configured safe interval. When disconnected, the latest sequence waits for the next connection. Running it again replaces—not appends to—the pending sequence. **Clear Queue** cancels it.
 
-Name-based recall requires Console synchronization and scene-name retrieval. Matching ignores capitalization and surrounding spaces. Missing or ambiguous names are rejected; the optional skip-invalid setting can continue a queued name sequence using only valid matches. Number-based queues are recommended for the most critical production workflows.
+Name-based recall requires Console synchronization and scene-name retrieval. Matching ignores capitalization and surrounding spaces. A name queue pressed before the scene names have first loaded (after start-up or a settings change) waits and runs once they are ready; `queued_scenes` shows the waiting names. Missing or ambiguous names are rejected; the optional skip-invalid setting can continue a queued name sequence using only valid matches. Number-based queues are recommended for the most critical production workflows.
 
 ## Faders
 
@@ -77,7 +77,7 @@ Send levels are not documented as readable by the protocol. The module remembers
 
 ## Connection variables
 
-- `online`: true only while the MIDI/TCP command socket can receive commands
+- `online`: true only once the console has answered over MIDI/TCP (a read-only check is sent on connect and every 15 seconds); while it is being checked, `command_connection_state` shows Synchronizing
 - `connection_status`: Connecting, Connected, Disconnected, or Connection failure
 - `command_connection_state`: Offline, Connecting, Ready, Recovering, or Degraded command-path lifecycle state
 - `synchronization_connection_state`: Disabled, Offline, Connecting, Synchronizing, Ready, Recovering, or Degraded AH-Net lifecycle state

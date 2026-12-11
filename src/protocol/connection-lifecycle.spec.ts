@@ -110,6 +110,7 @@ void describe('command connection lifecycle', () => {
 		const instance = createInstance()
 		const { socket, writes, getDestroyed } = fakeCommandSocket()
 		instance.tcpSocket = socket
+		instance.commandVerifiedSocket = socket // already answered once: routine 5 s limit
 
 		instance.scheduleCommandHealthProbe(socket)
 		context.mock.timers.tick(15_000)
@@ -154,5 +155,58 @@ void describe('command connection lifecycle', () => {
 		assert.equal(sceneStepFired, false)
 		assert.equal(nameRequestFired, false)
 		assert.equal(instance.sceneSequenceTimer, undefined)
+	})
+
+	void it('reports online only after the console answers its first health probe', (context) => {
+		context.mock.timers.enable({ apis: ['setTimeout'] })
+		const instance = createInstance()
+		const states: string[] = []
+		const online: boolean[] = []
+		instance.setCommandConnectionState = (state) => states.push(state)
+		instance.setConnectionVariables = (value) => online.push(value)
+		const { socket, writes } = fakeCommandSocket()
+		instance.tcpSocket = socket
+
+		instance.scheduleCommandHealthProbe(socket, 0)
+		context.mock.timers.tick(0)
+		assert.equal(writes.length, 1, 'the first probe goes out immediately')
+		assert.deepEqual(online, [], 'not online before the console answers')
+
+		instance.acknowledgeCommandHealthProbe({ type: 'name', midiChannel: 0, channel: 0, name: 'Input 1' })
+		assert.deepEqual(online, [true])
+		assert.deepEqual(states, ['Ready'])
+		assert.equal(instance.commandVerifiedSocket, socket)
+
+		context.mock.timers.tick(15_000)
+		instance.acknowledgeCommandHealthProbe({ type: 'name', midiChannel: 0, channel: 0, name: 'Input 1' })
+		assert.deepEqual(online, [true], 'later answers do not repeat the change')
+	})
+
+	void it('gives a just-connected console 10 seconds to answer and keeps reconnect backoff until it does', (context) => {
+		context.mock.timers.enable({ apis: ['setTimeout'] })
+		const instance = createInstance()
+		const { socket, getDestroyed } = fakeCommandSocket()
+		instance.tcpSocket = socket
+		instance.commandReconnectAttempt = 3
+
+		instance.scheduleCommandHealthProbe(socket, 0)
+		context.mock.timers.tick(0) // the first check goes out immediately
+		context.mock.timers.tick(9_999)
+		assert.equal(getDestroyed(), false, 'still waiting for a slow console')
+		context.mock.timers.tick(1)
+		assert.equal(getDestroyed(), true)
+		assert.equal(instance.commandReconnectAttempt, 4, 'backoff keeps growing while the console stays silent')
+	})
+
+	void it('resets reconnect backoff once the console answers', (context) => {
+		context.mock.timers.enable({ apis: ['setTimeout'] })
+		const instance = createInstance()
+		const { socket } = fakeCommandSocket()
+		instance.tcpSocket = socket
+		instance.commandReconnectAttempt = 3
+		instance.scheduleCommandHealthProbe(socket, 0)
+		context.mock.timers.tick(0)
+		instance.acknowledgeCommandHealthProbe({ type: 'name', midiChannel: 0, channel: 0, name: 'Input 1' })
+		assert.equal(instance.commandReconnectAttempt, 0)
 	})
 })

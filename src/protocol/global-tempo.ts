@@ -39,11 +39,35 @@ export function buildGlobalTempoPeriodMessage(periodMs: number): Buffer {
 	])
 }
 
+/**
+ * The console stores tempo as a whole-millisecond beat period and shows the BPM
+ * with its fraction dropped. Rounding 60000/bpm to the nearest millisecond can
+ * land just above it (73 BPM -> 822 ms = 72.99 BPM, shown as 72), so for a whole
+ * BPM pick the longest period that still shows that BPM: the largest p with
+ * 60000/(bpm + 1) < p <= 60000/bpm. Above about 244 BPM no whole millisecond
+ * fits; the nearest period is used. Other fractional BPMs keep nearest rounding.
+ */
+export function globalTempoPeriodForBpm(bpm: number): number {
+	// A value a hair off a whole number (e.g. 66.99 or 67.0000001 from another
+	// app's variable, displayed as 67) is treated as that whole number.
+	const whole = Math.round(bpm)
+	const target = Math.abs(bpm - whole) < 0.05 ? whole : bpm
+	const nearest = Math.round(60000 / target)
+	if (!Number.isInteger(target)) return nearest
+	const longest = Math.floor(60000 / target)
+	return longest > 60000 / (target + 1) ? longest : nearest
+}
+
+/** BPM as the console shows it: the fraction beyond one decimal is dropped, not rounded. */
+export function globalTempoDisplayBpm(bpm: number): number {
+	return Math.floor(bpm * 10 + 1e-6) / 10
+}
+
 export function buildGlobalTempoBpmMessage(bpm: number): { message: Buffer; periodMs: number; actualBpm: number } {
 	if (!Number.isFinite(bpm) || bpm < GLOBAL_TEMPO_MIN_BPM || bpm > GLOBAL_TEMPO_MAX_BPM) {
 		throw new RangeError(`Global tempo must be ${GLOBAL_TEMPO_MIN_BPM}-${GLOBAL_TEMPO_MAX_BPM} BPM`)
 	}
-	const periodMs = Math.round(60000 / bpm)
+	const periodMs = globalTempoPeriodForBpm(bpm)
 	return { message: buildGlobalTempoPeriodMessage(periodMs), periodMs, actualBpm: globalTempoPeriodToBpm(periodMs) }
 }
 
