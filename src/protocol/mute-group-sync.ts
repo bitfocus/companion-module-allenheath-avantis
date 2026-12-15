@@ -1,6 +1,12 @@
 export const MUTE_GROUP_COUNT = 8
 const FIRST_HANDLE = 0x02c1
 const FIRST_PROPERTY = 0x1028
+// The Avantis also broadcasts these handles on the Director session when the
+// physical softkeys toggle groups 7 and 8. Keep the subscription handles above.
+const BROADCAST_GROUPS = new Map([
+	[0x0c0c, 7],
+	[0x0c0f, 8],
+])
 
 export type MuteGroupUpdate = { group: number; muted: boolean }
 
@@ -59,6 +65,10 @@ export function parseMuteGroupFrame(frame: Buffer): MuteGroupUpdate | undefined 
 		return undefined
 	}
 	const handle = (frame[3] << 8) | frame[4]
-	const index = handle - FIRST_HANDLE
-	return index >= 0 && index < MUTE_GROUP_COUNT ? { group: index + 1, muted: frame[11] === 1 } : undefined
+	const group = handle - FIRST_HANDLE + 1
+	if (group >= 1 && group <= MUTE_GROUP_COUNT) return { group, muted: frame[11] === 1 }
+	const broadcastGroup = BROADCAST_GROUPS.get(handle)
+	return frame[2] === 0x03 && broadcastGroup !== undefined
+		? { group: broadcastGroup, muted: frame[11] === 1 }
+		: undefined
 }

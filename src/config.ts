@@ -49,6 +49,12 @@ export function isAhNetStateSyncEnabled(config: ModuleConfig): boolean {
 	)
 }
 
+export function getMainLrReadPath(config: ModuleConfig): number | undefined {
+	const value = config.mainLrReadPath
+	if (typeof value !== 'string' || !/^1f[0-9a-f]{2}$/i.test(value.trim())) return undefined
+	return Number.parseInt(value, 16)
+}
+
 export function shouldRetrieveAllSceneNames(config: ModuleConfig): boolean {
 	return isAhNetStateSyncEnabled(config) && config.retrieveAllSceneNames === true
 }
@@ -179,6 +185,16 @@ export function GetConfigFields(): SomeCompanionConfigField[] {
 			disableAutoExpression: true,
 			tooltip:
 				'Synchronize supported console states and variables when connected, including faders, names, colors, scenes, Mute Groups, Virtual Soundcheck, Global Key, Scale, and Tempo. This optional feature uses Allen & Heath proprietary, internal AH-Net behavior that may change or become unavailable after a firmware update.',
+		},
+		{
+			type: 'textinput',
+			label: 'Main LR feedback address (hex, optional)',
+			id: 'mainLrReadPath',
+			width: 6,
+			default: '',
+			isVisibleExpression: '$(options:ahNetStateSyncEnabled)',
+			tooltip:
+				'Override the Main LR read address only when a Director capture confirms a different address for this console.',
 		},
 		{
 			type: 'checkbox',

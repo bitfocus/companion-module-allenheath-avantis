@@ -95,3 +95,48 @@ void describe('console fader synchronization', () => {
 		)
 	})
 })
+
+void it('uses the Main LR override in the read registration', () => {
+	const target = buildConsoleFaderTargets(consoleLayoutA, true, 0x1fec).find(
+		({ variableId }) => variableId === 'fader_main_1',
+	)
+	assert.ok(target)
+	assert.equal(buildConsoleFaderSubscriptionMessage(target).readUInt16BE(17), 0x1fec)
+})
+
+void describe('send level subscriptions', () => {
+	const target = {
+		variableId: 'send_in1_to_stereo_aux_1',
+		label: 'Input 1 -> Stereo Aux 1',
+		family: 0x28,
+		handle: 0x4000,
+		path: 0x6f56,
+		midiOffset: 0,
+		midiChannel: 0,
+	}
+
+	void it('preserves the default fader subscription parameter', () => {
+		const message = buildConsoleFaderSubscriptionMessage(target)
+
+		assert.equal(message.toString('hex'), 'f00001002800030006000a0000400010006f5600fff7')
+	})
+
+	void it('builds the captured send level subscription', () => {
+		const message = buildConsoleFaderSubscriptionMessage(target, 0x0001)
+
+		assert.equal(message.toString('hex'), 'f00001002800030006000a0000400010006f560001f7')
+	})
+
+	void it('parses the captured send level feedback', () => {
+		const targets = new Map([[`${target.family}:${target.handle}`, target]])
+
+		const update = parseConsoleFaderUpdate(Buffer.from('f0000440000028100000027b41f7', 'hex'), targets)
+
+		assert.ok(update)
+		assert.equal(update.variableId, target.variableId)
+		assert.equal(update.handle, 0x4000)
+		assert.equal(update.path, 0x6f56)
+		assert.equal(update.ahNetValue, 0x7b41)
+		assert.equal(update.db, -4.74609375)
+	})
+})

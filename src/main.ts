@@ -16,6 +16,7 @@ import {
 	getChannelCapacities,
 	getFadeUpdatesPerSecond,
 	getConfiguredMixLayout,
+	getMainLrReadPath,
 	getSceneNameRetrievalLimit,
 	isAhNetStateSyncEnabled,
 	shouldRetrieveAllSceneNames,
@@ -91,6 +92,8 @@ import {
 import {
 	buildAhNetSurfaceIdentificationRequest,
 	buildInputFaderSubscriptionMessages,
+	ahNetFaderValueToDb,
+	dbToNearestMidiFaderLevel,
 	inputFaderSubscription,
 	parseInputFaderUpdate,
 } from './protocol/fader-sync.js'
@@ -100,6 +103,8 @@ import {
 	buildGlobalScaleSetterMessage,
 	parseGlobalKeyScaleFrame,
 } from './protocol/global-key-scale-sync.js'
+import { ConfirmedCommandQueue } from './protocol/confirmed-command-queue.js'
+import { buildSoftkeySyncMessages, parseSoftkeyAssignment, type SoftkeyAssignment } from './protocol/softkey-sync.js'
 import { MUTE_GROUP_COUNT, parseMuteGroupFrame } from './protocol/mute-group-sync.js'
 import { buildPriorityStateSyncBatches } from './protocol/state-sync-priority.js'
 import {
@@ -125,6 +130,16 @@ import {
 	parseConsoleFaderUpdate,
 	type ConsoleFaderTarget,
 } from './protocol/console-fader-sync.js'
+import {
+	INPUT_SEND_SYNC_FAMILY,
+	INPUT_SEND_SYNC_PARAMETER,
+	INPUT_SEND_FIRST_HANDLE,
+	INPUT_SEND_LAST_HANDLE,
+	inputSendPathFromConsoleLayout,
+	isVerifiedInputSendLayout,
+	inputSendBusTypeFromSoftkeyTarget,
+	type InputSendSubscription,
+} from './protocol/send-level-sync.js'
 import {
 	buildUsbPlaybackStartMessage,
 	buildUsbPlaybackSyncMessages,
@@ -157,6 +172,7 @@ import {
 	buildRackUfxCapabilityDiscoveryMessage,
 	parseConsoleConfigManagerDiscoveryFrame,
 	parseConsoleMixConfigurationFrame,
+	mainLrPathFromConsoleLayout,
 	parseNamedManagerDiscoveryFrame,
 	DPACK_DISCOVERY_HANDLE,
 	RACK_UFX_DISCOVERY_HANDLE,
@@ -273,6 +289,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	 */
 	sendLevelCache: Record<string, number> = {}
 
+	confirmedSendLevelCache: Record<string, number> = {}
+
 	/** Variables registered on demand for the sends that have actually been touched. */
 	sendVariableNames: Record<string, string> = {}
 	muteStateCache: Record<string, boolean> = {}
@@ -308,6 +326,11 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	subscribedInputFaders: number[] = []
 	ahNetFaderChannelsByHandle = new Map<number, number>()
 	ahNetConsoleFadersByHandle = new Map<string, ConsoleFaderTarget>()
+	ahNetSendSubscriptionsByKey = new Map<string, InputSendSubscription>()
+	ahNetSendSubscriptionsByHandle = new Map<string, InputSendSubscription>()
+	ahNetSendFaderTargetsByHandle = new Map<string, ConsoleFaderTarget>()
+	pendingInitialSendSync = new Set<string>()
+	nextAhNetSendHandle = INPUT_SEND_FIRST_HANDLE
 	pendingInitialFaderSync = new Set<number>()
 	pendingInitialConsoleFaderSync = new Set<string>()
 	initialFaderSyncRetryCount = 0
@@ -326,6 +349,14 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	stripMetadataTargets = new Map<string, { target: StripMetadataTarget; kind: 'name' | 'color' }>()
 	lastGlobalTempoTapAt?: number
 	globalTempoBpm?: number
+	readonly softkeyAssignments = new Map<number, SoftkeyAssignment>()
+	private readonly softkeyCommands = new ConfirmedCommandQueue((target) => {
+		this.log(
+			'warn',
+			`SoftKey ${target}: confirmation timed out. Waiting commands dropped until fresh console feedback.`,
+		)
+	})
+
 	muteGroupStates: Array<boolean | undefined> = Array.from({ length: MUTE_GROUP_COUNT })
 	ufxBypassStates: Array<boolean | undefined> = Array.from({ length: UFX_BYPASS_COUNT })
 	ufxPluginBypassStates: Array<boolean | undefined> = Array.from({ length: UFX_PLUGIN_BYPASS_COUNT })
@@ -342,6 +373,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	ahNetSceneManagerFamily?: number
 	ahNetPlaybackManagerFamily?: number
 	pendingAhNetManagerDiscovery?: AhNetManagerName
+	ahNetSoftkeyFamily?: number
 	discoveredConsoleLayout?: AvantisConsoleMixConfiguration
 	discoveredDPack?: boolean
 	discoveredRackUfx?: boolean
@@ -442,6 +474,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 		if (this.tcpSocket) {
 			this.tcpSocket.destroy()
+			this.softkeyCommands?.clear()
 			delete this.tcpSocket
 		}
 
@@ -492,6 +525,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 			socket.on('close', () => {
 				if (this.tcpSocket !== socket) return
+				this.softkeyCommands?.clear()
 				delete this.tcpSocket
 				this.clearCommandSessionTimers()
 				this.handleCommandConnectionUnavailable()
@@ -570,12 +604,14 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	retireCommandSocket(socket: net.Socket): void {
 		if (this.tcpSocket !== socket) return
 		this.clearCommandSessionTimers()
+		this.softkeyCommands?.clear()
 		delete this.tcpSocket
 		socket.destroy()
 		this.handleCommandConnectionUnavailable()
 	}
 
 	handleCommandConnectionUnavailable(): void {
+		this.invalidateConfirmedSendLevels()
 		if (!this.connectionLifecycleActive) return
 		this.updateStatus(InstanceStatus.Disconnected)
 		this.setCommandConnectionState('Recovering')
@@ -631,7 +667,13 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const previousRackUfxInstalled = this.config.rackUfxInstalled === true
 		const nextDPackEnabled = this.discoveredDPack ?? this.config.dPackEnabled === true
 		const nextRackUfxInstalled = this.discoveredRackUfx ?? previousRackUfxInstalled
+		const configuredMainPath = getMainLrReadPath(this.config)
+		const currentMainPath = [...this.ahNetConsoleFadersByHandle.values()].find(
+			(target) => target.variableId === 'fader_main_1',
+		)?.path
+		const nextMainPath = configuredMainPath ?? mainLrPathFromConsoleLayout(layout)
 		const synchronizationShapeChanged =
+			(currentMainPath !== undefined && nextMainPath !== undefined && currentMainPath !== nextMainPath) ||
 			previousInputCount !== (nextDPackEnabled ? 96 : 64) ||
 			previousRackUfxInstalled !== nextRackUfxInstalled ||
 			previousLayout.monoGroups !== layout.monoGroups ||
@@ -680,6 +722,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			setTimeout(() => this.initAhNet(), 50)
 		} else {
 			this.log('debug', 'Console topology confirmed without restarting synchronization')
+			this.registerAssignedAhNetSendSubscriptions()
 		}
 	}
 
@@ -699,6 +742,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			return
 		this.lastSceneName = name
 		this.sceneNameCache[sceneNumber] = name
+		this.refreshSoftkeySceneLabels(sceneNumber)
 		this.setVariableValues({ last_scene_name: name })
 		if (shouldRetrieveAllSceneNames(this.config)) {
 			this.setVariableValues({ [`scene_name_${sceneNumber}`]: name })
@@ -716,10 +760,737 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		if (!Number.isInteger(sceneNumber) || sceneNumber < 1 || sceneNumber > avantisConfig.config.sceneCount || !name)
 			return
 		this.sceneNameCache[sceneNumber] = name
+		this.refreshSoftkeySceneLabels(sceneNumber)
 		// The synchronized name event identifies the scene that was actually recalled. Unlike the
 		// selected/current-scene snapshot, it is authoritative for last-recalled scene tracking.
 		this.setLastSceneNumber(sceneNumber)
 		this.setLastSceneName(sceneNumber, name)
+	}
+	getSoftkeyChannelVariableId(type?: number, number?: number): string | undefined {
+		if (type === undefined || number === undefined) return undefined
+
+		const prefixes: Record<number, string> = {
+			1: 'input',
+			2: 'mono_group',
+			3: 'stereo_group',
+			4: 'mono_aux',
+			5: 'stereo_aux',
+			6: 'mono_fx_send',
+			7: 'stereo_fx_send',
+			8: 'main',
+			9: 'mono_matrix',
+			10: 'stereo_matrix',
+			11: 'fx_return',
+			12: 'dca',
+			18: 'ufx_send',
+			19: 'ufx_return',
+		}
+
+		const prefix = prefixes[type]
+		if (!prefix) return undefined
+
+		return type === 1 ? `input_name_${number}` : `${prefix}_${number}_name`
+	}
+
+	getSoftkeyChannelName(type?: number, number?: number): string | undefined {
+		const variableId = this.getSoftkeyChannelVariableId(type, number)
+		if (!variableId) return undefined
+
+		const name =
+			type === 1 && number !== undefined ? this.inputNameCache?.[number - 1] : this.consoleStripNameCache?.[variableId]
+
+		const trimmed = name?.trim()
+		return trimmed && trimmed !== 'Unknown' ? trimmed : undefined
+	}
+
+	refreshSoftkeyChannelLabels(variableId: string): void {
+		for (const [key, assignment] of this.softkeyAssignments ?? []) {
+			const source = this.getSoftkeyChannelVariableId(assignment.channelType, assignment.channelNumber)
+
+			const target = this.getSoftkeyChannelVariableId(assignment.targetType, assignment.targetNumber)
+
+			if (source === variableId || target === variableId) {
+				this.setVariableValues({
+					[`softkey_${key}_label`]: this.formatSoftkey(key),
+				})
+			}
+		}
+	}
+
+	refreshSoftkeySceneLabels(sceneNumber: number): void {
+		for (const [key, assignment] of this.softkeyAssignments ?? []) {
+			if (assignment.sceneRecall === sceneNumber) {
+				this.setVariableValues({
+					[`softkey_${key}_label`]: this.formatSoftkey(key),
+				})
+			}
+		}
+	}
+
+	updateSoftkeyChannelName(variableId: string, name: string): void {
+		const input = /^input_name_(\d+)$/.exec(variableId)
+
+		if (input) {
+			this.inputNameCache[Number(input[1]) - 1] = name
+		} else {
+			this.consoleStripNameCache[variableId] = name
+		}
+
+		this.refreshSoftkeyChannelLabels(variableId)
+	}
+
+	getDynamicSoftkeyLabel(assignment: SoftkeyAssignment): string {
+		const channelTypes: Record<number, string> = {
+			1: 'Input',
+			2: 'Mono Group',
+			3: 'Stereo Group',
+			4: 'Mono Aux',
+			5: 'Stereo Aux',
+			6: 'Mono FX Send',
+			7: 'Stereo FX Send',
+			8: 'Main',
+			9: 'Mono Matrix',
+			10: 'Stereo Matrix',
+			11: 'FX Return',
+			12: 'DCA',
+			18: 'Stereo UFX Send',
+			19: 'UFX Return',
+		}
+
+		const channelLabel = (type?: number, number?: number): string | undefined => {
+			if (type === undefined || number === undefined) return undefined
+			const name = this.getSoftkeyChannelName(type, number)
+			if (name) return name
+			if (type === 8 && number === 1) return 'Main LR'
+			if (type === 8 && number === 3) return 'Msum'
+			return channelTypes[type] ? `${channelTypes[type]} ${number}` : undefined
+		}
+
+		const source = channelLabel(assignment.channelType, assignment.channelNumber)
+		const target = channelLabel(assignment.targetType, assignment.targetNumber)
+
+		switch (assignment.functionId) {
+			case 'sceneRecall': {
+				const scene = assignment.sceneRecall
+				if (scene === undefined) break
+				const name = this.sceneNameCache?.[scene]?.trim()
+				return name && name !== 'Unknown' ? `Scene ${scene} · ${name}` : assignment.label
+			}
+
+			case 'mute':
+				if (source) return `Mute · ${source}`
+				break
+
+			case 'mix':
+				if (source) return `Mix · ${source}`
+				break
+
+			case 'pafl':
+				if (source) return `PAFL · ${source}`
+				break
+
+			case 'sel':
+				if (source) return `Sel · ${source} · ${assignment.screen ?? 'None'}`
+				break
+
+			case 'levelUp':
+				if (source) return `Level Up · ${source}`
+				break
+
+			case 'levelDown':
+				if (source) return `Level Down · ${source}`
+				break
+
+			case 'sendLevelUp':
+				if (source && target) return `Send Level Up · ${source} → ${target}`
+				break
+
+			case 'sendLevelDown':
+				if (source && target) return `Send Level Down · ${source} → ${target}`
+				break
+
+			case 'assign':
+				if (source && target) {
+					const mode = assignment.inverted ? 'Assign Invert' : 'Assign'
+					return `${mode} · ${source} → ${target}`
+				}
+				break
+
+			case 'talkbackAssign':
+				if (target) return `Talkback Assign · ${target}`
+				break
+
+			case 'faderStart':
+				if (source) return `Fader Start · ${source}`
+				break
+
+			case 'faderOnOff':
+				if (source) return `Fader On/Off · ${source}`
+				break
+
+			case 'ammChannel':
+				if (source) return `AMM ${assignment.ammNumber ?? 1} · ${source}`
+				break
+
+			case 'channelProcessing': {
+				const processing = ['Preamp Model', 'LPF', 'HPF', 'Gate', 'Insert A', 'Insert B', 'Compressor', 'PEQ']
+
+				const name = processing[(assignment.processingType ?? 0) - 1]
+				if (source && name) return `${name} · ${source}`
+				break
+			}
+
+			case 'paflMixSelScene':
+				if (source) return `PAFL Mix Sel Scene · ${source}`
+				break
+		}
+
+		return assignment.label
+	}
+
+	private resetAhNetSendSubscriptions(): void {
+		this.ahNetSendSubscriptionsByKey?.clear()
+		this.ahNetSendSubscriptionsByHandle?.clear()
+		this.ahNetSendFaderTargetsByHandle?.clear()
+		this.pendingInitialSendSync?.clear()
+		this.nextAhNetSendHandle = INPUT_SEND_FIRST_HANDLE
+		this.invalidateConfirmedSendLevels()
+	}
+
+	private allocateAhNetSendHandle(): number | undefined {
+		if (this.nextAhNetSendHandle > INPUT_SEND_LAST_HANDLE) return undefined
+
+		return this.nextAhNetSendHandle++
+	}
+
+	private buildAhNetSendFaderTarget(subscription: InputSendSubscription): ConsoleFaderTarget {
+		return {
+			variableId: subscription.cacheKey,
+			label: `Input ${subscription.input} -> ${subscription.busType} ${subscription.busNumber}`,
+			family: INPUT_SEND_SYNC_FAMILY,
+			handle: subscription.handle,
+			path: subscription.path,
+			midiOffset: 0,
+			midiChannel: subscription.srcChannel,
+		}
+	}
+
+	private buildAhNetSendSubscriptionMessage(subscription: InputSendSubscription): Buffer {
+		return buildConsoleFaderSubscriptionMessage(this.buildAhNetSendFaderTarget(subscription), INPUT_SEND_SYNC_PARAMETER)
+	}
+
+	private createAhNetSendSubscription(assignment: SoftkeyAssignment): InputSendSubscription | undefined {
+		const layout = this.discoveredConsoleLayout
+
+		if (this.config.useManualConsoleConfig === true || !this.consoleDiscoverySettled) return undefined
+
+		if (!layout || !isVerifiedInputSendLayout(layout)) return undefined
+
+		const cacheKey = this.getSoftkeySendCacheKey(assignment)
+		if (!cacheKey) return undefined
+
+		const busType = inputSendBusTypeFromSoftkeyTarget(assignment.targetType)
+
+		const input = assignment.channelNumber
+		const busNumber = assignment.targetNumber
+
+		if (busType === undefined || input === undefined || busNumber === undefined) return undefined
+
+		const path = inputSendPathFromConsoleLayout(layout, input, busType, busNumber)
+
+		if (path === undefined) return undefined
+
+		const existing = this.ahNetSendSubscriptionsByKey.get(cacheKey)
+
+		if (existing) {
+			if (existing.path !== path) return undefined
+			return existing
+		}
+
+		const [srcMidiChnl, srcChannel, destMidiChnl, destChannel] = cacheKey.split(':').map(Number)
+
+		if (
+			srcMidiChnl !== 0 ||
+			![srcChannel, destMidiChnl, destChannel].every((value) => Number.isInteger(value) && value >= 0 && value <= 127)
+		)
+			return undefined
+
+		const handle = this.allocateAhNetSendHandle()
+		if (handle === undefined) return undefined
+
+		return {
+			cacheKey,
+			input,
+			busType,
+			busNumber,
+			path,
+			handle,
+			srcChannel,
+			destMidiChnl,
+			destChannel,
+		}
+	}
+
+	private storeAhNetSendSubscription(subscription: InputSendSubscription): boolean {
+		const cacheKey = subscription.cacheKey
+		const handleKey = `${INPUT_SEND_SYNC_FAMILY}:${subscription.handle}`
+
+		if (this.ahNetSendSubscriptionsByKey.has(cacheKey)) return false
+
+		if (this.ahNetSendSubscriptionsByHandle.has(handleKey)) return false
+
+		this.ahNetSendSubscriptionsByKey.set(cacheKey, subscription)
+		this.ahNetSendSubscriptionsByHandle.set(handleKey, subscription)
+		this.ahNetSendFaderTargetsByHandle.set(handleKey, this.buildAhNetSendFaderTarget(subscription))
+		this.pendingInitialSendSync.add(cacheKey)
+
+		return true
+	}
+
+	private registerAssignedAhNetSendSubscriptions(): void {
+		if (!this.softkeyAssignments) return
+		if (!this.isAhNetConnectionReady()) return
+
+		for (const assignment of this.softkeyAssignments.values()) {
+			this.registerAhNetSendSubscription(assignment)
+		}
+	}
+
+	private registerAhNetSendSubscription(assignment: SoftkeyAssignment): void {
+		if (!this.isAhNetConnectionReady()) return
+		if (!this.ahNetSendSubscriptionsByKey) return
+
+		const subscription = this.createAhNetSendSubscription(assignment)
+
+		if (!subscription) return
+
+		if (!this.storeAhNetSendSubscription(subscription)) return
+
+		const sent = this.writeAhNetCommand(
+			this.buildAhNetSendSubscriptionMessage(subscription),
+			`subscribe Send ${subscription.cacheKey}`,
+		)
+
+		if (!sent) {
+			const handleKey = `${INPUT_SEND_SYNC_FAMILY}:${subscription.handle}`
+
+			this.ahNetSendSubscriptionsByKey.delete(subscription.cacheKey)
+
+			this.ahNetSendSubscriptionsByHandle.delete(handleKey)
+			this.ahNetSendFaderTargetsByHandle.delete(handleKey)
+			this.pendingInitialSendSync.delete(subscription.cacheKey)
+		}
+	}
+
+	private handleAhNetSendLevelUpdate(frame: Buffer): void {
+		if (!this.ahNetSendFaderTargetsByHandle?.size) return
+
+		const update = parseConsoleFaderUpdate(frame, this.ahNetSendFaderTargetsByHandle)
+
+		if (!update) return
+
+		const handleKey = `${update.family}:${update.handle}`
+		const subscription = this.ahNetSendSubscriptionsByHandle.get(handleKey)
+
+		if (!subscription) return
+
+		const layout = this.discoveredConsoleLayout
+
+		if (
+			!layout ||
+			!this.consoleDiscoverySettled ||
+			this.config.useManualConsoleConfig === true ||
+			!isVerifiedInputSendLayout(layout)
+		)
+			return
+
+		const currentPath = inputSendPathFromConsoleLayout(
+			layout,
+			subscription.input,
+			subscription.busType,
+			subscription.busNumber,
+		)
+
+		if (currentPath !== subscription.path) return
+
+		const cacheKey = subscription.cacheKey
+		const level = update.midiLevel
+
+		this.confirmedSendLevelCache[cacheKey] = level
+
+		this.updateSendLevel(cacheKey, subscription.srcChannel, subscription.destMidiChnl, subscription.destChannel, level)
+
+		this.pendingInitialSendSync.delete(cacheKey)
+		this.refreshSoftkeySendLabels(cacheKey)
+		this.softkeyCommands?.confirm(`Send ${cacheKey}`, level)
+	}
+
+	getSoftkeySendCacheKey(assignment: SoftkeyAssignment): string | undefined {
+		if (assignment.functionId !== 'sendLevelUp' && assignment.functionId !== 'sendLevelDown') return undefined
+
+		if (assignment.channelType !== 1) return undefined
+		if (![4, 5, 6, 7, 18].includes(assignment.targetType ?? 0)) return undefined
+
+		const source = this.getSoftkeyMidiAddress(assignment.channelType, assignment.channelNumber)
+
+		const destination = this.getSoftkeyMidiAddress(assignment.targetType, assignment.targetNumber)
+
+		if (!source || !destination) return undefined
+
+		const base = (this.config.midiBase ?? 1) - 1
+
+		return `${source.midiOffset - base}:${source.channel}:${destination.midiOffset - base}:${destination.channel}`
+	}
+
+	refreshSoftkeySendLabels(cacheKey?: string): void {
+		if (!this.softkeyAssignments) return
+
+		for (const [key, assignment] of this.softkeyAssignments) {
+			if (assignment.functionId !== 'sendLevelUp' && assignment.functionId !== 'sendLevelDown') continue
+
+			if (cacheKey !== undefined && this.getSoftkeySendCacheKey(assignment) !== cacheKey) continue
+
+			this.setVariableValues({
+				[`softkey_${key}_label`]: this.formatSoftkey(key),
+			})
+		}
+	}
+
+	formatSoftkey(key: number): string {
+		const assignment = this.softkeyAssignments.get(key)
+		if (!assignment) return 'Waiting for assignment'
+
+		if (assignment.functionId === 'sendLevelUp' || assignment.functionId === 'sendLevelDown') {
+			const cacheKey = this.getSoftkeySendCacheKey(assignment)
+
+			const level = cacheKey === undefined ? undefined : this.confirmedSendLevelCache?.[cacheKey]
+
+			return `${this.getDynamicSoftkeyLabel(assignment)}\n${level === undefined ? 'Unknown' : formatLevel(level)}`
+		}
+		if (assignment.mainLevelDown || assignment.mainLevelUp) {
+			const level = this.faderLevelCache[`${(this.config.midiBase ?? 1) + 3}:48`]
+			return `${assignment.label}\n${level === undefined ? 'Unknown' : formatLevel(level)}`
+		}
+		if (assignment.vscMode !== undefined) return `${assignment.label}\n${this.virtualSoundcheckMode}`
+		if (assignment.muteGroup === undefined) return this.getDynamicSoftkeyLabel(assignment)
+		const muted = this.muteGroupStates[assignment.muteGroup - 1]
+		return `${assignment.label}
+${muted === undefined ? 'Unknown' : muted ? 'Muted' : 'Unmuted'}`
+	}
+
+	getSoftkeyMidiAddress(type?: number, number?: number): { midiOffset: number; channel: number } | undefined {
+		if (type === undefined || number === undefined || !Number.isInteger(number) || number < 1) {
+			return undefined
+		}
+
+		const base = (this.config.midiBase ?? 1) - 1
+
+		if (type === 1) {
+			if (number > getChannelCapacities(this.config).inputCount) return undefined
+
+			return {
+				midiOffset: base,
+				channel: number - 1,
+			}
+		}
+
+		const nameId = this.getSoftkeyChannelVariableId(type, number)
+		if (!nameId) return undefined
+
+		const variableId = `fader_${nameId.replace(/_name$/, '')}`
+
+		const target = buildConsoleFaderTargets(
+			getConfiguredMixLayout(this.config),
+			this.config.rackUfxInstalled === true,
+		).find((entry) => entry.variableId === variableId)
+
+		if (!target) return undefined
+
+		return {
+			midiOffset: base + target.midiOffset,
+			channel: target.midiChannel,
+		}
+	}
+
+	pressConfiguredSoftkey(key: number): void {
+		const assignment = this.softkeyAssignments.get(key)
+		if (this.ahNetSessionInitialized && assignment) {
+			switch (assignment.functionId) {
+				case 'mute': {
+					const address = this.getSoftkeyMidiAddress(assignment.channelType, assignment.channelNumber)
+
+					if (!address) return
+
+					const cacheKey = `${address.midiOffset}:${address.channel}`
+
+					if (this.muteStateCache[cacheKey] === undefined) {
+						this.log('warn', `SoftKey ${key}: mute state unknown`)
+						return
+					}
+
+					this.handleMuteAction({ channel: address.channel, mute: 'toggle' }, address.midiOffset)
+
+					return
+				}
+
+				case 'levelUp':
+				case 'levelDown': {
+					if (assignment.mainLevelUp || assignment.mainLevelDown) break
+
+					const address = this.getSoftkeyMidiAddress(assignment.channelType, assignment.channelNumber)
+
+					if (!address) return
+
+					const cacheKey = `${address.midiOffset}:${address.channel}`
+					const target = `Fader ${cacheKey}`
+
+					const queued = this.softkeyCommands.enqueue(target, () => {
+						const currentAssignment = this.softkeyAssignments.get(key)
+
+						if (
+							!this.ahNetSessionInitialized ||
+							!currentAssignment ||
+							currentAssignment.functionId !== assignment.functionId ||
+							currentAssignment.channelType !== assignment.channelType ||
+							currentAssignment.channelNumber !== assignment.channelNumber ||
+							currentAssignment.levelMinRaw !== assignment.levelMinRaw ||
+							currentAssignment.levelMaxRaw !== assignment.levelMaxRaw
+						) {
+							return
+						}
+
+						const current = this.faderLevelCache[cacheKey]
+
+						if (current === undefined) {
+							this.log('warn', `SoftKey ${key}: fader level unknown`)
+							return
+						}
+
+						const minRaw = assignment.levelMinRaw ?? 0x0000
+						const maxRaw = assignment.levelMaxRaw ?? 0x8a00
+
+						if (minRaw > maxRaw) return
+
+						const min = minRaw === 0 ? LEVEL_MIN : dbToNearestMidiFaderLevel(ahNetFaderValueToDb(minRaw))
+
+						const max = dbToNearestMidiFaderLevel(ahNetFaderValueToDb(maxRaw))
+
+						const increase = assignment.functionId === 'levelUp'
+
+						if (increase && current >= max) return
+						if (!increase && current <= min) return
+
+						const next = adjustLevel(current, increase ? 1 : -1, min, max)
+
+						if (next === current) return
+
+						this.clearFaderFadeTimers(cacheKey)
+
+						return this.sendFaderLevel({ channel: address.channel, level: String(next) }, address.midiOffset)
+							? next
+							: undefined
+					})
+
+					if (!queued) {
+						this.log('warn', `SoftKey ${key}: ${target} is waiting for console feedback or its queue is full`)
+					}
+
+					return
+				}
+
+				case 'sendLevelUp':
+				case 'sendLevelDown': {
+					if (assignment.channelType !== 1) return
+					if (![4, 5, 6, 7, 18].includes(assignment.targetType ?? 0)) return
+
+					const source = this.getSoftkeyMidiAddress(assignment.channelType, assignment.channelNumber)
+
+					const destination = this.getSoftkeyMidiAddress(assignment.targetType, assignment.targetNumber)
+
+					if (!source || !destination) return
+
+					const baseMidi = (this.config.midiBase ?? 1) - 1
+					const srcMidiChnl = source.midiOffset - baseMidi
+					const destMidiChnl = destination.midiOffset - baseMidi
+
+					const cacheKey = `${srcMidiChnl}:${source.channel}:${destMidiChnl}:${destination.channel}`
+					const target = `Send ${cacheKey}`
+
+					const queued = this.softkeyCommands.enqueue(target, () => {
+						const currentAssignment = this.softkeyAssignments.get(key)
+
+						if (!this.ahNetSessionInitialized || !currentAssignment) return
+
+						if (
+							currentAssignment.functionId !== assignment.functionId ||
+							currentAssignment.channelType !== assignment.channelType ||
+							currentAssignment.channelNumber !== assignment.channelNumber ||
+							currentAssignment.targetType !== assignment.targetType ||
+							currentAssignment.targetNumber !== assignment.targetNumber ||
+							currentAssignment.levelMinRaw !== assignment.levelMinRaw ||
+							currentAssignment.levelMaxRaw !== assignment.levelMaxRaw
+						)
+							return
+
+						const current = this.confirmedSendLevelCache?.[cacheKey]
+
+						if (current === undefined) {
+							this.log('warn', `SoftKey ${key}: confirmed send level unknown`)
+							return
+						}
+
+						const minRaw = assignment.levelMinRaw ?? 0x0000
+						const maxRaw = assignment.levelMaxRaw ?? 0x8a00
+
+						if (minRaw > maxRaw) return
+
+						const min = minRaw === 0 ? LEVEL_MIN : dbToNearestMidiFaderLevel(ahNetFaderValueToDb(minRaw))
+
+						const max = dbToNearestMidiFaderLevel(ahNetFaderValueToDb(maxRaw))
+
+						const increase = assignment.functionId === 'sendLevelUp'
+
+						if (increase && current >= max) return
+						if (!increase && current <= min) return
+
+						let next = adjustLevel(current, increase ? 1 : -1, min, max)
+
+						if (increase && current === 0 && next < 7) {
+							next = Math.min(7, max)
+						}
+
+						if (!increase && min === 0 && next < 7) {
+							next = 0
+						}
+
+						if (next === current) return
+
+						const command = Buffer.from([
+							...SysExHeader,
+							source.midiOffset,
+							0x0d,
+							source.channel,
+							destination.midiOffset,
+							destination.channel,
+							next,
+							0xf7,
+						])
+
+						return this.writeCommand(command, target) ? next : undefined
+					})
+
+					if (!queued) {
+						this.log('warn', `SoftKey ${key}: ${target} is waiting for console feedback or its queue is full`)
+					}
+
+					return
+				}
+
+				case 'sceneRecall': {
+					const scene = assignment.sceneRecall
+
+					if (
+						scene !== undefined &&
+						Number.isInteger(scene) &&
+						scene >= 1 &&
+						scene <= avantisConfig.config.sceneCount
+					) {
+						this.recallSceneNumber(scene)
+					}
+
+					return
+				}
+
+				case 'ufxBypass': {
+					const unit = assignment.ufxNumber
+
+					if (unit === undefined || !Number.isInteger(unit) || unit < 1 || unit > UFX_BYPASS_COUNT) {
+						return
+					}
+
+					const bypassed = this.ufxBypassStates[unit - 1]
+
+					if (bypassed === undefined) {
+						this.log('warn', `SoftKey ${key}: UFX bypass state unknown`)
+						return
+					}
+
+					this.setUfxBypass(unit, !bypassed)
+					return
+				}
+
+				case 'usbRecord': {
+					if (this.usbRecorderRecording === false) {
+						this.startUsbRecorder()
+					} else if (this.usbRecorderRecording === undefined) {
+						this.log('warn', `SoftKey ${key}: USB recorder state unknown`)
+					}
+
+					return
+				}
+			}
+
+			if (assignment.vscMode !== undefined) {
+				this.sendVirtualSoundcheckMode(assignment.vscMode)
+				return
+			}
+			if (assignment.globalTapTempo) {
+				this.tapGlobalTempo()
+				return
+			}
+			if (assignment.usbStop) {
+				if (assignment.usbStop === 'playback') this.stopUsbPlayback()
+				else this.stopUsbRecorder()
+				return
+			}
+		}
+		const group = assignment?.muteGroup
+		if (
+			!this.ahNetSessionInitialized ||
+			(!assignment?.mainLevelDown && !assignment?.mainLevelUp && group === undefined)
+		) {
+			this.log('warn', `SoftKey ${key}: supported assignment and active synchronization required`)
+			return
+		}
+		const target = group === undefined ? 'Main LR' : `Mute Group ${group}`
+		const queued = this.softkeyCommands.enqueue(target, () => {
+			// A pending touch belongs to the assignment it was made against.
+			const current = this.softkeyAssignments.get(key)
+			if (
+				!this.ahNetSessionInitialized ||
+				current?.mainLevelDown !== assignment?.mainLevelDown ||
+				current?.mainLevelUp !== assignment?.mainLevelUp ||
+				current?.muteGroup !== group
+			)
+				return
+			const midiOffset = (this.config.midiBase ?? 1) + 3
+			if (group !== undefined) {
+				const muted = this.muteGroupStates[group - 1]
+				if (muted === undefined) return
+				return this.handleMuteAction({ channel: 0x45 + group, mute: !muted }, midiOffset) ? !muted : undefined
+			}
+			const level = this.faderLevelCache[`${midiOffset}:48`]
+			if (level === undefined || (level === LEVEL_MIN && !assignment?.mainLevelUp)) {
+				const main = [...this.ahNetConsoleFadersByHandle.values()].find((fader) => fader.variableId === 'fader_main_1')
+				if (main)
+					this.writeAhNetCommand(buildConsoleFaderSubscriptionMessage(main), 'refresh Main LR level for SoftKey')
+				return
+			}
+			const next = adjustLevel(level, assignment?.mainLevelUp ? 1 : -1, dbToLevel(-50), LEVEL_MAX)
+			if (next === level) return
+			this.clearFaderFadeTimers(`${midiOffset}:48`)
+			return this.sendFaderLevel({ channel: 0x30, level: String(next) }, midiOffset) ? next : undefined
+		})
+		if (!queued) this.log('warn', `SoftKey ${key}: ${target} is waiting for console feedback or its queue is full`)
+	}
+
+	clearSoftkeyAssignments(): void {
+		this.softkeyCommands?.clear()
+		delete this.ahNetSoftkeyFamily
+		for (const key of this.softkeyAssignments?.keys() ?? []) {
+			this.setVariableValues({ [`softkey_${key}_label`]: 'Waiting for assignment' })
+		}
+		this.softkeyAssignments?.clear()
 	}
 
 	setMuteGroupState(group: number, muted: boolean): void {
@@ -729,6 +1500,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const note = 0x45 + group
 		this.muteStateCache[`${midiChannel}:${note}`] = muted
 		this.setVariableValues({ [`mute_group_${group}_state`]: muted ? 'Muted' : 'Unmuted' })
+		for (const [key, assignment] of this.softkeyAssignments ?? []) {
+			if (assignment.muteGroup === group) this.setVariableValues({ [`softkey_${key}_label`]: this.formatSoftkey(key) })
+		}
 		this.checkFeedbacks('mute_group')
 	}
 
@@ -851,6 +1625,21 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		}, initialDelay)
 	}
 
+	invalidateConfirmedSendLevel(cacheKey: string): void {
+		if (this.confirmedSendLevelCache) {
+			delete this.confirmedSendLevelCache[cacheKey]
+		}
+
+		this.softkeyCommands?.clearTarget(`Send ${cacheKey}`)
+		this.refreshSoftkeySendLabels(cacheKey)
+	}
+
+	invalidateConfirmedSendLevels(): void {
+		this.confirmedSendLevelCache = {}
+		this.softkeyCommands?.clearMatching('Send ')
+		this.refreshSoftkeySendLabels()
+	}
+
 	setConsoleStateUnknown(): void {
 		this.setTalkbackActive(undefined)
 		this.setMasterStripsLocked(undefined)
@@ -937,10 +1726,15 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.virtualSoundcheckModeValue = mode
 		this.virtualSoundcheckMode = mode === undefined ? 'Unknown' : virtualSoundcheckModeName(mode)
 		this.setVariableValues({ virtual_soundcheck_mode: this.virtualSoundcheckMode })
+		for (const [key, assignment] of this.softkeyAssignments ?? []) {
+			if (assignment.vscMode !== undefined)
+				this.setVariableValues({ [`softkey_${key}_label`]: this.formatSoftkey(key) })
+		}
 		this.checkFeedbacks('virtual_soundcheck_mode')
 	}
 
 	destroyAhNetConnection(markUnknown: boolean, preserveDiscovery = false): void {
+		this.clearSoftkeyAssignments()
 		this.dropHeldAhNetCommands('console synchronization was restarted')
 		this.clearAhNetLeaseRenewalTimer()
 		this.clearStateVerificationTimers()
@@ -951,6 +1745,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			delete this.ahNetSocket
 			socket.destroy()
 		}
+		this.resetAhNetSendSubscriptions()
 		this.ahNetReceiveBuffer = Buffer.alloc(0)
 		this.ahNetSessionInitialized = false
 		this.ahNetSceneStateReceived = false
@@ -988,7 +1783,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	retireAhNetSocket(socket: net.Socket): void {
 		if (this.ahNetSocket !== socket) return
 		delete this.ahNetSocket
+		this.clearSoftkeyAssignments()
 		this.dropHeldAhNetCommands('the console synchronization connection was lost')
+		this.resetAhNetSendSubscriptions()
 		this.ahNetReceiveBuffer = Buffer.alloc(0)
 		this.ahNetSessionInitialized = false
 		this.ahNetSceneStateReceived = false
@@ -1138,7 +1935,12 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const syncGlobalKeyScale = isAhNetStateSyncEnabled(this.config) && this.config.rackUfxInstalled === true
 		const syncState = isAhNetStateSyncEnabled(this.config)
 		const consoleFaderTargets = syncState
-			? buildConsoleFaderTargets(getConfiguredMixLayout(this.config), this.config.rackUfxInstalled === true)
+			? buildConsoleFaderTargets(
+					getConfiguredMixLayout(this.config),
+					this.config.rackUfxInstalled === true,
+					getMainLrReadPath(this.config) ??
+						(this.discoveredConsoleLayout && mainLrPathFromConsoleLayout(this.discoveredConsoleLayout)),
+				)
 			: []
 		for (const target of consoleFaderTargets) {
 			this.ahNetConsoleFadersByHandle.set(`${target.family}:${target.handle}`, target)
@@ -1350,11 +2152,14 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	}
 
 	getNextAhNetManagerDiscovery(): AhNetManagerName | undefined {
-		return nextManagerToDiscover({
-			scene: this.ahNetSceneManagerFamily,
-			bankSwitcher: this.ahNetBankSwitcherFamily,
-			playback: this.ahNetPlaybackManagerFamily,
-		})
+		return (
+			nextManagerToDiscover({
+				scene: this.ahNetSceneManagerFamily,
+				bankSwitcher: this.ahNetBankSwitcherFamily,
+				playback: this.ahNetPlaybackManagerFamily,
+			}) ??
+			(this.config.ahNetStateSyncEnabled && this.ahNetSoftkeyFamily === undefined ? 'Surface Soft Controls' : undefined)
+		)
 	}
 
 	requestNextAhNetManagerDiscovery(socket: net.Socket): void {
@@ -1499,6 +2304,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.sceneDirectoryConsecutiveTimeouts = 0
 		const sceneNumber = sceneIndex + 1
 		this.sceneNameCache[sceneNumber] = name
+		this.refreshSoftkeySceneLabels(sceneNumber)
 		this.setVariableValues({ [`scene_name_${sceneNumber}`]: name })
 		if (this.lastSceneNumber === sceneNumber) this.setLastSceneName(sceneNumber, name)
 		this.sceneDirectoryTimer = setTimeout(() => {
@@ -1671,17 +2477,29 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const channelIndex = update.channel - 1
 		const midiBase = (this.config.midiBase ?? 1) - 1
 		this.faderLevelCache[`${midiBase}:${channelIndex}`] = update.midiLevel
+		this.softkeyCommands?.confirm(`Fader ${midiBase}:${channelIndex}`, update.midiLevel)
 		const display = update.db <= -60 ? '-inf dB' : `${Number(update.db.toFixed(1))} dB`
 		this.setVariableValues({ [`fader_input_${update.channel}`]: display })
 		this.pendingInitialFaderSync.delete(update.channel)
 		this.finishInitialFaderSyncIfComplete()
 	}
 
+	refreshMainSoftkeyLabels(variableId: string): void {
+		if (variableId !== 'fader_main_1') return
+		for (const [key, assignment] of this.softkeyAssignments ?? []) {
+			if (assignment.mainLevelDown || assignment.mainLevelUp)
+				this.setVariableValues({ [`softkey_${key}_label`]: this.formatSoftkey(key) })
+		}
+	}
+
 	applyAhNetConsoleFaderUpdate(update: ConsoleFaderTarget & { db: number; midiLevel: number }): void {
 		const midiBase = (this.config.midiBase ?? 1) - 1
 		this.faderLevelCache[`${midiBase + update.midiOffset}:${update.midiChannel}`] = update.midiLevel
+		this.softkeyCommands?.confirm(`Fader ${midiBase + update.midiOffset}:${update.midiChannel}`, update.midiLevel)
 		const display = update.db <= -60 ? '-inf dB' : `${Number(update.db.toFixed(1))} dB`
 		this.setVariableValues({ [update.variableId]: display })
+		this.refreshMainSoftkeyLabels(update.variableId)
+		if (update.variableId === 'fader_main_1') this.softkeyCommands?.confirm('Main LR', update.midiLevel)
 		this.pendingInitialConsoleFaderSync.delete(update.variableId)
 		this.finishInitialFaderSyncIfComplete()
 	}
@@ -1758,8 +2576,30 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				continue
 			}
 
-			const end = this.ahNetReceiveBuffer.indexOf(0xf7, 1)
-			if (end < 0) return
+			if (this.ahNetReceiveBuffer.length < 11) return
+
+			const payloadLength = this.ahNetReceiveBuffer.readUInt16BE(9)
+			const frameLength = 12 + payloadLength
+
+			if (frameLength > MAX_AHNET_INCOMPLETE_FRAME_BYTES) {
+				this.log('warn', 'Invalid AH-Net frame length')
+				const socket = this.ahNetSocket
+				if (socket) this.retireAhNetSocket(socket)
+				else this.ahNetReceiveBuffer = Buffer.alloc(0)
+				return
+			}
+
+			if (this.ahNetReceiveBuffer.length < frameLength) return
+
+			const end = frameLength - 1
+
+			if (this.ahNetReceiveBuffer[end] !== 0xf7) {
+				this.log('warn', 'Invalid AH-Net frame terminator')
+				const socket = this.ahNetSocket
+				if (socket) this.retireAhNetSocket(socket)
+				else this.ahNetReceiveBuffer = Buffer.alloc(0)
+				return
+			}
 
 			const frame = this.ahNetReceiveBuffer.subarray(0, end + 1)
 			this.ahNetReceiveBuffer = this.ahNetReceiveBuffer.subarray(end + 1)
@@ -1820,7 +2660,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 			const stripMetadata = parseStripMetadataUpdate(frame, this.stripMetadataTargets)
 			if (stripMetadata?.kind === 'name') {
-				this.setVariableValues({ [stripMetadataVariableId(stripMetadata.target, 'name')]: stripMetadata.name })
+				const variableId = stripMetadataVariableId(stripMetadata.target, 'name')
+				this.updateSoftkeyChannelName(variableId, stripMetadata.name)
+				this.setVariableValues({ [variableId]: stripMetadata.name })
 			} else if (stripMetadata?.kind === 'color') {
 				this.setVariableValues({
 					[stripMetadataVariableId(stripMetadata.target, 'color')]:
@@ -1828,8 +2670,21 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				})
 			}
 
+			const softkey =
+				this.config.ahNetStateSyncEnabled && this.ahNetSoftkeyFamily !== undefined
+					? parseSoftkeyAssignment(frame, this.ahNetSoftkeyFamily)
+					: undefined
+			if (softkey) {
+				this.log('debug', `Softkey ${softkey.key}: ${frame.toString('hex')}`)
+				this.softkeyAssignments.set(softkey.key, softkey.assignment)
+				this.registerAhNetSendSubscription(softkey.assignment)
+				this.setVariableValues({ [`softkey_${softkey.key}_label`]: this.formatSoftkey(softkey.key) })
+			}
 			const muteGroup = parseMuteGroupFrame(frame)
-			if (muteGroup !== undefined) this.setMuteGroupState(muteGroup.group, muteGroup.muted)
+			if (muteGroup !== undefined) {
+				this.setMuteGroupState(muteGroup.group, muteGroup.muted)
+				this.softkeyCommands?.confirm(`Mute Group ${muteGroup.group}`, muteGroup.muted)
+			}
 
 			const ufxBypass = parseUfxBypassFrame(frame)
 			if (ufxBypass !== undefined) this.receiveUfxFeedback(`rack:${ufxBypass.unit}`, ufxBypass.bypassed)
@@ -1874,6 +2729,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 					if (socket && !socket.destroyed) {
 						for (const message of buildSceneStateSyncMessages(managerFamily)) socket.write(message)
 					}
+				} else if (managerName === 'Surface Soft Controls') {
+					this.ahNetSoftkeyFamily = managerFamily
+					if (socket && !socket.destroyed) socket.write(Buffer.concat(buildSoftkeySyncMessages(managerFamily)))
 				} else {
 					this.ahNetPlaybackManagerFamily = managerFamily
 					this.log('debug', `Discovered Playback Manager family 0x${managerFamily.toString(16)}`)
@@ -1896,6 +2754,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 			const consoleFaderUpdate = parseConsoleFaderUpdate(frame, this.ahNetConsoleFadersByHandle)
 			if (consoleFaderUpdate !== undefined) this.applyAhNetConsoleFaderUpdate(consoleFaderUpdate)
+
+			this.handleAhNetSendLevelUpdate(frame)
 		}
 	}
 
@@ -1978,7 +2838,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			this.acknowledgeCommandHealthProbe(reply)
 			const baseMidiChannel = (this.config.midiBase ?? 1) - 1
 			if (reply?.midiChannel === baseMidiChannel && reply.channel <= 95 && reply.type === 'name') {
-				this.inputNameCache[reply.channel] = reply.name
+				this.updateSoftkeyChannelName(`input_name_${reply.channel + 1}`, reply.name)
 				this.setVariableValues({ [`input_name_${reply.channel + 1}`]: reply.name })
 			} else if (reply?.midiChannel === baseMidiChannel && reply.channel <= 95 && reply.type === 'color') {
 				this.inputColorCache[reply.channel] = reply.color
@@ -1988,7 +2848,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			} else if (reply !== undefined) {
 				const target = this.consoleStripInfoTargets.get(`${reply.midiChannel}:${reply.channel}`)
 				if (target && reply.type === 'name') {
-					this.consoleStripNameCache[target.nameVariableId] = reply.name
+					this.updateSoftkeyChannelName(target.nameVariableId, reply.name)
 					this.setVariableValues({ [target.nameVariableId]: reply.name })
 				} else if (target && reply.type === 'color') {
 					this.consoleStripColorCache[target.colorVariableId] = reply.color
@@ -2030,6 +2890,14 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			return
 		}
 
+		const key = `${srcMidiChnl}:${srcChannel}:${destMidiChnl}:${destChannel}`
+
+		// AH-Net is authoritative for registered input sends.
+		if (this.ahNetSendSubscriptionsByKey?.has(key)) return
+
+		this.confirmedSendLevelCache ??= {}
+		this.confirmedSendLevelCache[key] = level
+
 		this.updateSendLevel(
 			`${srcMidiChnl}:${srcChannel}:${destMidiChnl}:${destChannel}`,
 			srcChannel,
@@ -2037,6 +2905,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			destChannel,
 			level,
 		)
+		this.refreshSoftkeySendLabels(key)
+		this.softkeyCommands?.confirm(`Send ${key}`, level)
 	}
 
 	processIncomingMidi(data: Buffer): void {
@@ -2080,6 +2950,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 						const isMuted = velocity >= 0x40
 						const key = `${midiCh}:${note}`
 
+						const group = midiCh === (this.config.midiBase ?? 1) + 3 ? note - 0x45 : 0
+						if (group >= 1 && group <= MUTE_GROUP_COUNT) {
+							queueMicrotask(() => this.softkeyCommands?.confirm(`Mute Group ${group}`, isMuted))
+						}
 						if (this.muteStateCache[key] !== isMuted) {
 							this.muteStateCache[key] = isMuted
 							changedMutes = true
@@ -2155,6 +3029,9 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 							if (channel !== undefined) {
 								this.faderLevelCache[`${midiCh}:${channel}`] = val
 								this.updateFaderLevelVariable(midiCh, channel, val)
+								this.softkeyCommands?.confirm(`Fader ${midiCh}:${channel}`, val)
+								if (channel === 0x30 && midiCh === (this.config.midiBase ?? 1) + 3)
+									this.softkeyCommands?.confirm('Main LR', val)
 							}
 						}
 					}
@@ -2178,6 +3055,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 						const bank = this.sceneBankByMidiChannel[midiCh] ?? 0
 						const sceneNumber = bank * 128 + program + 1
 						if (sceneNumber >= 1 && sceneNumber <= avantisConfig.config.sceneCount) {
+							this.invalidateConfirmedSendLevels()
 							this.setLastSceneNumber(sceneNumber)
 						}
 					}
@@ -2225,6 +3103,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const variableId = faderVariableId(midiOffset - midiBase, channel)
 		if (!variableId) return
 		this.setVariableValues({ [variableId]: formatLevel(level) })
+		this.refreshMainSoftkeyLabels(variableId)
 	}
 
 	action(action: ActionExecution): void {
@@ -2825,7 +3704,10 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 		this.log('debug', `Recalling Scene ${sceneNumber}`)
 		const sent = this.writeCommand(message, `Scene ${sceneNumber} recall`)
-		if (sent) this.setLastSceneNumber(sceneNumber)
+		if (sent) {
+			this.invalidateConfirmedSendLevels()
+			this.setLastSceneNumber(sceneNumber)
+		}
 		return sent
 	}
 
@@ -3100,7 +3982,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 			opt.channelName,
 		)
 		const channel = parseInt(opt.channel)
-		this.inputNameCache[channel] = transmittedName
+		this.updateSoftkeyChannelName(`input_name_${channel + 1}`, transmittedName)
 		this.setVariableValues({ [`input_name_${channel + 1}`]: transmittedName })
 		return [message]
 	}
@@ -3134,6 +4016,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 
 		return sourceChannels.map((sourceChannel) => {
 			const source = parseInt(String(sourceChannel))
+			this.invalidateConfirmedSendLevel(`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`)
 			this.updateSendLevel(
 				`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`,
 				source,
@@ -3187,6 +4070,7 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		const source = parseInt(String(opt.srcChannel))
 		const level = parseInt(levelAsHexString)
 
+		this.invalidateConfirmedSendLevel(`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`)
 		this.updateSendLevel(
 			`${srcMidiChnl}:${source}:${destMidiChnl}:${opt.destChannel}`,
 			source,

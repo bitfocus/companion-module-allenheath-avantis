@@ -24,6 +24,7 @@ import { MMC_TRANSPORT_CHOICES } from './protocol/mmc.js'
 import { GLOBAL_TEMPO_MAX_BPM, GLOBAL_TEMPO_MIN_BPM } from './protocol/global-tempo.js'
 import { UFX_BYPASS_COUNT } from './protocol/ufx-bypass.js'
 import { buildConsoleFaderTargets } from './protocol/console-fader-sync.js'
+import { SOFTKEY_COUNT } from './protocol/softkey-sync.js'
 import { LEVEL_DOCUMENTED_FINITE_MIN, LEVEL_MAX } from './protocol/levels.js'
 
 type ChoiceGroup = {
@@ -604,6 +605,24 @@ export function UpdateActions(self: ModuleInstance): void {
 			'Request a fresh scene-name directory from the console for the configured retrieval range without reconnecting.',
 		options: [],
 		callback: () => self.refreshSceneNames(),
+	}
+
+	actions['softkey_press'] = {
+		name: 'SoftKeys: Press Configured Key',
+		description: 'Execute a supported SoftKey assignment read from the console.',
+		options: [
+			{
+				type: 'dropdown',
+				id: 'key',
+				label: 'SoftKey',
+				default: 24,
+				choices: Array.from({ length: SOFTKEY_COUNT }, (_, index) => ({
+					id: index + 1,
+					label: `SoftKey ${index + 1}`,
+				})),
+			},
+		],
+		callback: (action) => self.pressConfiguredSoftkey(Number(action.options.key)),
 	}
 
 	actions['scene_recall'] = {

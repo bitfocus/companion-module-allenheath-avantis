@@ -18,4 +18,20 @@ void describe('Avantis AH-Net Mute Group synchronization', () => {
 		assert.deepEqual(parseMuteGroupFrame(Buffer.from('f0000302c300251000000101f7', 'hex')), { group: 3, muted: true })
 		assert.deepEqual(parseMuteGroupFrame(Buffer.from('f0000302c800251000000100f7', 'hex')), { group: 8, muted: false })
 	})
+	void it('parses the group broadcasts captured after pressing the physical softkeys', () => {
+		for (const [handle, group] of [
+			['0c0c', 7],
+			['0c0f', 8],
+		] as const) {
+			assert.deepEqual(parseMuteGroupFrame(Buffer.from(`f00003${handle}00251000000101f7`, 'hex')), {
+				group,
+				muted: true,
+			})
+			assert.deepEqual(parseMuteGroupFrame(Buffer.from(`f00003${handle}00251000000100f7`, 'hex')), {
+				group,
+				muted: false,
+			})
+		}
+		assert.equal(parseMuteGroupFrame(Buffer.from('f000030bdc00251000000101f7', 'hex')), undefined)
+	})
 })

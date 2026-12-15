@@ -19,6 +19,18 @@ export type AvantisConsoleMixConfiguration = {
 	stereoPafl: number
 }
 
+/** Main LR follows the allocated Group, FX and Aux channels in the observed LR layouts. */
+export function mainLrPathFromConsoleLayout(layout: AvantisConsoleMixConfiguration): number | undefined {
+	if (layout.mainMode !== 'LR' && layout.mainMode !== 'LR+MSum') return undefined
+	return (
+		0x1fc0 +
+		layout.monoGroups +
+		layout.monoFx +
+		layout.monoAuxes +
+		2 * (layout.stereoGroups + layout.stereoFx + layout.stereoAuxes)
+	)
+}
+
 export function buildConsoleConfigManagerDiscoveryMessage(): Buffer {
 	return buildNamedManagerDiscoveryMessage(CONSOLE_CONFIG_MANAGER_NAME, CONSOLE_CONFIG_DISCOVERY_HANDLE)
 }

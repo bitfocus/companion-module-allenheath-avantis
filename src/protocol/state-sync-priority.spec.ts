@@ -76,7 +76,7 @@ void describe('AH-Net subscription priorities', () => {
 		const colors = buildStripMetadataSyncMessages(targets, 'color')
 		const faders = [
 			...Array.from({ length: 96 }, (_, channel) => buildInputFaderSubscriptionMessages(channel + 1)).flat(),
-			...buildConsoleFaderTargets(layout, true).map(buildConsoleFaderSubscriptionMessage),
+			...buildConsoleFaderTargets(layout, true).map((target) => buildConsoleFaderSubscriptionMessage(target)),
 		]
 		const firstWriteIndex = (message: Buffer): number => {
 			const index = writes.findIndex((write) => write.message.equals(message))
