@@ -187,3 +187,54 @@ void describe('AH-Net lease renewal lifecycle', () => {
 		assert.deepEqual(instance.initAhNetCalls, ['recovery'])
 	})
 })
+
+void describe('AH-Net frame validation', () => {
+	void it('processes a session acknowledgement followed by an object frame', (context) => {
+		context.mock.timers.enable({ apis: ['setTimeout'] })
+
+		const instance = createInstance()
+		instance.ahNetReconnectAttempt = 3
+		instance.stripMetadataTargets = new Map()
+		instance.ahNetFaderChannelsByHandle = new Map()
+		instance.ahNetConsoleFadersByHandle = new Map()
+
+		const session = Buffer.from('e000040203c87de7', 'hex')
+		const object = Buffer.from('f0000440000028100000027b41f7', 'hex')
+
+		instance.processAhNetData(Buffer.concat([session, object]))
+
+		assert.equal(instance.ahNetReconnectAttempt, 0)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+	})
+
+	void it('retires the connection after an invalid frame terminator', (context) => {
+		context.mock.timers.enable({ apis: ['setTimeout'] })
+
+		const instance = createInstance()
+		const socket = fakeSocket()
+		instance.ahNetSocket = socket
+
+		instance.processAhNetData(Buffer.from('f0000440000028100000027b4100', 'hex'))
+
+		assert.equal(instance.ahNetSocket, undefined)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+
+		context.mock.timers.tick(1000)
+		assert.deepEqual(instance.initAhNetCalls, ['recovery'])
+	})
+
+	void it('rejects an oversized declared frame length', (context) => {
+		context.mock.timers.enable({ apis: ['setTimeout'] })
+
+		const instance = createInstance()
+		instance.ahNetSocket = fakeSocket()
+
+		instance.processAhNetData(Buffer.from('f00004400000281000ffff', 'hex'))
+
+		assert.equal(instance.ahNetSocket, undefined)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+
+		context.mock.timers.tick(1000)
+		assert.deepEqual(instance.initAhNetCalls, ['recovery'])
+	})
+})

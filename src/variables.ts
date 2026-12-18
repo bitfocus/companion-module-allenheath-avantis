@@ -9,6 +9,7 @@ import {
 } from './config.js'
 import { UFX_GLOBAL_KEY_CHOICES, UFX_GLOBAL_SCALE_CHOICES, UFX_RETURN_COUNT, UFX_SEND_COUNT } from './protocol/ufx.js'
 import { CHANNEL_COLOR_LABELS } from './protocol/channel-info.js'
+import { SOFTKEY_COUNT } from './protocol/softkey-sync.js'
 import { MUTE_GROUP_COUNT } from './protocol/mute-group-sync.js'
 import { UFX_BYPASS_COUNT } from './protocol/ufx-bypass.js'
 import { buildConsoleFaderTargets } from './protocol/console-fader-sync.js'
@@ -139,6 +140,12 @@ export function UpdateVariableDefinitions(self: ModuleInstance, setInitialValues
 			definitions[`scene_name_${scene}`] = { name: `Scene ${scene} Name` }
 			initialValues[`scene_name_${scene}`] = self.sceneNameCache[scene] ?? 'Unknown'
 		}
+	}
+	for (let key = 1; key <= SOFTKEY_COUNT; key++) {
+		definitions[`softkey_${key}_label`] = { name: `SoftKey ${key} Assignment and State` }
+		initialValues[`softkey_${key}_label`] = self.softkeyAssignments?.has(key)
+			? self.formatSoftkey(key)
+			: 'Waiting for assignment'
 	}
 	for (let group = 1; group <= MUTE_GROUP_COUNT; group++) {
 		definitions[`mute_group_${group}_state`] = { name: `Mute Group ${group} State` }
