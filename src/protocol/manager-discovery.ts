@@ -1,4 +1,8 @@
-export type AhNetManagerName = 'Bank Switcher Manager' | 'Scene Manager Intermediate' | 'Playback Manager'
+export type AhNetManagerName =
+	| 'Bank Switcher Manager'
+	| 'Scene Manager Intermediate'
+	| 'Playback Manager'
+	| 'Surface Soft Controls'
 
 /** Scene state must be restored before lock and transport subscriptions. */
 export function nextManagerToDiscover(families: {

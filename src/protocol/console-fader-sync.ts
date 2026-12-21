@@ -21,7 +21,11 @@ export type ConsoleFaderUpdate = ConsoleFaderTarget & {
 const STANDARD_FX_RETURN_COUNT = 12
 const DCA_COUNT = 16
 
-export function buildConsoleFaderTargets(layout: ConfiguredMixLayout, rackUfxInstalled: boolean): ConsoleFaderTarget[] {
+export function buildConsoleFaderTargets(
+	layout: ConfiguredMixLayout,
+	rackUfxInstalled: boolean,
+	mainLrPath = 0x1fe2,
+): ConsoleFaderTarget[] {
 	const targets: ConsoleFaderTarget[] = []
 	let nextHandle = 0x3000
 	const add = (
@@ -41,7 +45,7 @@ export function buildConsoleFaderTargets(layout: ConfiguredMixLayout, rackUfxIns
 	for (let i = 0; i < layout.stereoAuxes; i++)
 		add(`fader_stereo_aux_${i + 1}`, `Stereo Aux ${i + 1}`, 0x31, 0x1fd4 + i * 2, 2, 0x40 + i)
 
-	add('fader_main_1', 'LR Main', 0x31, 0x1fe2, 4, 0x30)
+	add('fader_main_1', 'LR Main', 0x31, mainLrPath, 4, 0x30)
 	if (layout.mSumEnabled) add('fader_main_3', 'Msum Main', 0x31, 0x1fe4, 4, 0x32)
 
 	for (let i = 0; i < layout.monoMatrices; i++)
@@ -81,7 +85,7 @@ export function buildConsoleFaderTargets(layout: ConfiguredMixLayout, rackUfxIns
 	return targets
 }
 
-export function buildConsoleFaderSubscriptionMessage(target: ConsoleFaderTarget): Buffer {
+export function buildConsoleFaderSubscriptionMessage(target: ConsoleFaderTarget, parameter = 0x00ff): Buffer {
 	return Buffer.from([
 		0xf0,
 		0x00,
@@ -102,8 +106,8 @@ export function buildConsoleFaderSubscriptionMessage(target: ConsoleFaderTarget)
 		0x00,
 		(target.path >> 8) & 0xff,
 		target.path & 0xff,
-		0x00,
-		0xff,
+		(parameter >> 8) & 0xff,
+		parameter & 0xff,
 		0xf7,
 	])
 }

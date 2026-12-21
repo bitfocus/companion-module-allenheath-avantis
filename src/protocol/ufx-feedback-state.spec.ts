@@ -225,3 +225,81 @@ void describe('RackUltraFX feedback freshness and write reconciliation', () => {
 		assert.deepEqual(state.finish('key', latest), { deferred: 2 })
 	})
 })
+
+void describe('AH-Net length-based frame processing', () => {
+	void it('processes a complete object frame', () => {
+		const instance = harness()
+
+		instance.processAhNetData(keyFrame(5))
+
+		assert.equal(instance.ufxGlobalKey, 5)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+	})
+
+	void it('preserves an embedded F7 in the high data byte', () => {
+		const instance = harness()
+		const frame = Buffer.from('f000044000002810000002f78cf7', 'hex')
+
+		instance.processAhNetData(Buffer.concat([frame, keyFrame(5)]))
+
+		assert.equal(instance.ufxGlobalKey, 5)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+		assert.ok(instance.ahNetSocket)
+	})
+
+	void it('preserves an embedded F7 in the low data byte', () => {
+		const instance = harness()
+		const frame = Buffer.from('f0000440000028100000026cf7f7', 'hex')
+
+		instance.processAhNetData(Buffer.concat([frame, keyFrame(7)]))
+
+		assert.equal(instance.ufxGlobalKey, 7)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+		assert.ok(instance.ahNetSocket)
+	})
+
+	void it('retains a fragmented object header', () => {
+		const instance = harness()
+		const frame = keyFrame(5)
+
+		instance.processAhNetData(frame.subarray(0, 10))
+
+		assert.equal(instance.ufxGlobalKey, undefined)
+		assert.equal(instance.ahNetReceiveBuffer.length, 10)
+
+		instance.processAhNetData(frame.subarray(10))
+
+		assert.equal(instance.ufxGlobalKey, 5)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+	})
+
+	void it('retains fragmented object payload and terminator', () => {
+		const instance = harness()
+		const frame = keyFrame(7)
+
+		instance.processAhNetData(frame.subarray(0, 11))
+
+		assert.equal(instance.ufxGlobalKey, undefined)
+
+		instance.processAhNetData(frame.subarray(11, 12))
+
+		assert.equal(instance.ufxGlobalKey, undefined)
+		assert.equal(instance.ahNetReceiveBuffer.length, 12)
+
+		instance.processAhNetData(frame.subarray(12))
+
+		assert.equal(instance.ufxGlobalKey, 7)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+	})
+
+	void it('processes multiple object frames in one TCP chunk', () => {
+		const instance = harness()
+
+		instance.processAhNetData(Buffer.concat([keyFrame(2), keyFrame(5), keyFrame(7)]))
+
+		assert.equal(instance.ufxGlobalKey, 7)
+		assert.equal(instance.ahNetReceiveBuffer.length, 0)
+
+		assert.equal(instance.values.filter((values) => 'ufx_global_key' in values).length, 3)
+	})
+})

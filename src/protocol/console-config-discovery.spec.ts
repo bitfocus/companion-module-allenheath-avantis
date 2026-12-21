@@ -7,6 +7,7 @@ import {
 	buildRackUfxCapabilityDiscoveryMessage,
 	parseConsoleConfigManagerDiscoveryFrame,
 	parseConsoleMixConfigurationFrame,
+	mainLrPathFromConsoleLayout,
 	parseNamedManagerDiscoveryFrame,
 	DPACK_DISCOVERY_HANDLE,
 	RACK_UFX_DISCOVERY_HANDLE,
@@ -105,4 +106,16 @@ void describe('Avantis console mix configuration discovery', () => {
 		assert.equal(parseConsoleMixConfigurationFrame(frame, 0x0008), undefined)
 		assert.equal(parseConsoleMixConfigurationFrame(frame.subarray(0, -1), 0x0007), undefined)
 	})
+})
+
+void it('derives Main LR from the two captured mix configurations', () => {
+	for (const [hex, path] of [
+		['f00002620000071002000c0204000402070202020101fff7', 0x1fe2],
+		['f00002620000071002000c0a000c000a060000010102fff7', 0x1fec],
+	] as const) {
+		const layout = parseConsoleMixConfigurationFrame(Buffer.from(hex, 'hex'), 7)
+		assert.ok(layout)
+		assert.equal(mainLrPathFromConsoleLayout(layout), path)
+		assert.equal(mainLrPathFromConsoleLayout({ ...layout, mainMode: 'L C R' }), undefined)
+	}
 })
